@@ -2,6 +2,7 @@ from copy import deepcopy
 import os
 from pathlib import Path
 import sys
+import time
 from fastapi import FastAPI
 
 HERE = Path(__file__).resolve().parent
@@ -89,8 +90,8 @@ class _InitialNoPathRecovery:
 
     def handle_snapshot(self, payload, received_at):
         from astar_module import NoPathError
-        from rds_http_interface_package.rms_conversion_layer import to_internal_active, build_results_from_context
-        from interface_result_callback import callback_result
+        from rds_http_interface_package.rms_conversion_layer import to_internal_active, build_results_from_context, build_failure_callback
+        from rds_http_interface_package.interface_result_callback import callback_result, planning_failure_info, send_callback_payload
         from realtime_conflict_monitor import RealtimeMonitorResult
         from types import SimpleNamespace
         import contextlib
@@ -99,6 +100,21 @@ class _InitialNoPathRecovery:
         self.monitor.snapshot_seq += 1
         diagnostics = []
         decision = 'WAITING_INITIAL_PATH'
+        started = time.perf_counter()
+
+        def report_failure(exc):
+            if self.pending is None:
+                return
+            try:
+                send_callback_payload(build_failure_callback(
+                    task_id=self.pending[2]['task_id'],
+                    processing_time=f"{int(round((time.perf_counter() - started) * 1000))}ms",
+                    info=planning_failure_info(exc),
+                ))
+                self.pending = None
+            except Exception as callback_exc:
+                diagnostics.append(f'失败结果回调未保存：{callback_exc}')
+
         merged = deepcopy(self.original_payload)
         # Only current occupancy updates the retained initial planning input.
         for field in ('lockedStations', 'controlAreas'):
@@ -138,9 +154,11 @@ class _InitialNoPathRecovery:
         except NoPathError as exc:
             self.candidate_key = None
             diagnostics.append(str(exc))
+            report_failure(exc)
         except Exception as exc:
             decision = 'ERROR'
             diagnostics.append(f'{type(exc).__name__}: {exc}')
+            report_failure(exc)
             if self.pending is None:
                 self.last_key = None
                 self.candidate_key = None
@@ -190,18 +208,3 @@ def health():
         "realtimeProcessorConfigured": realtime_stats["processorConfigured"],
         "socketRealtime": SOCKETIO_REALTIME.status(),
     }
-
-
-@app.get('/_integration/check-rds')
-def check_rds():
-    """Read-only reverse connectivity probe; never creates a planning task."""
-    import json
-    from urllib.request import build_opener, ProxyHandler
-    base=os.getenv('RDS_BASE_URL', configured_rds_base_url()).rstrip('/')
-    try:
-        with build_opener(ProxyHandler({})).open(base+'/health',timeout=3) as response:
-            body=json.loads(response.read())
-        ok=body.get('status')=='ok' and body.get('service')=='simulated-rms'
-        return dict(ok=ok,url=base,error='' if ok else '回调地址不是模拟RDS服务')
-    except Exception as exc:
-        return dict(ok=False,url=base,error=str(exc))

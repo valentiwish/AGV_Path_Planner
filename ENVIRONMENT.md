@@ -34,7 +34,7 @@ Set-Location D:\Project\AGV_Path_Planner
 
 该脚本固定使用 `.venv`，无需激活环境，依次执行 `pip check` 和 Python 标准库 `unittest`。任何失败都会使脚本报错；测试输出保存在 `.test_artifacts\test-report-*.txt`，服务与算法日志也保存在 `.test_artifacts`。
 
-25 项测试覆盖依赖版本与导入、FFmpeg、源码语法、运行配置、最短路径/单向边/禁用节点、规划结果契约、实时快照版本与过期语义、HTTP 校验、服务生命周期，以及真实 Uvicorn + 本地模拟 RDS/PusherGo 的 WebSocket 订阅、主动规划、ACK 和 HTTP 结果回调。其中 3 项 Windows 批处理测试验证缺环境提示、解释器选择/失败退出码，以及从其他目录实际启动服务。测试使用动态回环端口，不向现场服务发送业务请求；临时服务在测试结束时停止。
+24 项测试覆盖依赖版本与导入、FFmpeg、源码语法、运行配置、最短路径/单向边/禁用节点、规划结果契约、实时快照版本与过期语义、HTTP 校验、服务生命周期，以及真实 Uvicorn + 本地模拟 RDS/PusherGo 的 WebSocket 订阅、主动规划、ACK 和 HTTP 结果回调。其中 3 项 Windows 批处理测试验证缺环境提示、解释器选择/失败退出码，以及从其他目录实际启动服务。测试使用动态回环端口，不向现场服务发送业务请求；临时服务在测试结束时停止。
 
 ## 重建环境
 

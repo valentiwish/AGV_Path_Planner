@@ -469,9 +469,9 @@ class _RMSInternalBuilder:
             start_id = lookup.get((group, start))
             end_id = lookup.get((group, end))
             if start_id is None:
-                raise RMSInputError(f"{path}.startPoint {start!r} is not in group {group!r} pathList")
+                raise RMSInputError(f"机器人 {robot_name} 的起点站点 {start} 不存在于地图组 {group}；请检查地图站点配置")
             if end_id is None:
-                raise RMSInputError(f"{path}.endPoint {end!r} is not in group {group!r} pathList")
+                raise RMSInputError(f"机器人 {robot_name} 的目标站点 {end} 不存在于地图组 {group}；请检查地图站点配置")
 
             agv_id = robot_id_for_name(robot_name)
             task_id = index + 1
@@ -2092,10 +2092,11 @@ def to_internal_realtime(
         planning_time_context=planning_time_context,
         node_stay_time=node_stay_time,
     )
-    from rms_execution_timeline import execution_profile, boundary_eta
+    from rms_execution_timeline import execution_profile, boundary_eta, _legacy_wait_padding_indices
     data = _normalize_realtime_for_current_converter(payload)['data']
     context = result.map_data['rms_context']
     profiles = {}
+    nav_callback_ranges = {}
     for agv, robot in context['robot_name_by_agv_id'].items():
         group = context['group_by_agv_id'][agv]
         converted_path = list(result.runtime_paths_by_agv_id.get(agv, []) or [])
@@ -2105,6 +2106,9 @@ def to_internal_realtime(
                                     allow_unreported_stationary_task=True)
         if not profile['path']:
             continue
+        # Capture the actual queue split before station reservations advance
+        # the internal solver boundary. A reserved station is not a sent task.
+        nav_start_index = int(profile['boundary'])
         # The converter has already combined the dispatched prefix with the
         # station-lock boundary.  Carry that boundary into the timing profile
         # instead of letting taskStatusMap reduce it to the current edge.
@@ -2117,6 +2121,43 @@ def to_internal_realtime(
             ]
             if candidates:
                 profile['boundary'] = max(int(profile['boundary']), int(candidates[0]))
+        nav = list(data['navTaskQueueMap'].get(robot, []) or [])
+        if nav:
+            lookup = result.map_data['node_id_by_group_and_name']
+            nav_path = [lookup[(group, nav[0]['startPoint'])]]
+            for step in nav:
+                u = lookup[(group, step['startPoint'])]
+                v = lookup[(group, step['endPoint'])]
+                if int(nav_path[-1]) != int(u):
+                    raise RMSInputError(f'{robot}: unsent queue is not continuous')
+                if u != v:
+                    nav_path.append(v)
+            if list(profile['path'][nav_start_index:]) != nav_path:
+                raise RMSInputError(f'{robot}: cannot align unsent queue with execution task order')
+            running = list(data['runningTaskMap'].get(robot, []) or [])
+            padding = _legacy_wait_padding_indices(running + nav)
+            retained = []
+            position = nav_start_index
+            for index, step in enumerate(nav):
+                if position >= int(profile['boundary']):
+                    break
+                if len(running) + index not in padding:
+                    retained.append(deepcopy(step))
+                if step['startPoint'] != step['endPoint']:
+                    position += 1
+            # These unsent waits are returned unchanged with the retained
+            # prefix, so their duration must also remain in its time windows.
+            for index in range(nav_start_index, int(profile['boundary'])):
+                if index in profile['waits']:
+                    profile['fixed_waits'][index] = profile['waits'][index]
+                    profile['fixed_slots'][index] = profile['slots'].get(index, 0)
+            nav_callback_ranges[agv] = {
+                'start_index': nav_start_index,
+                'boundary_index': int(profile['boundary']),
+                'start_node': int(nav_path[0]),
+                'end_node': int(nav_path[-1]),
+                'retained_steps': retained,
+            }
         profile['origin'] = float(result.aligned_snapshot_time or 0.)
         profiles[agv] = profile
         result.runtime_paths_by_agv_id[agv] = list(profile['path'])
@@ -2130,6 +2171,7 @@ def to_internal_realtime(
             result.task_status_by_agv_id[agv]['remaining_wait_time'] = profile['fixed_waits'][0]
         context['diagnostics'].append(f'{robot}: inferred source locks={sorted(profile["inferred_locks"])}')
     context['execution_profiles'] = profiles
+    context['nav_callback_ranges'] = nav_callback_ranges
     from rms_execution_timeline import business_roles
     context['business_roles'] = business_roles(realtime_data=data)
     return result
@@ -2378,22 +2420,28 @@ def build_callback_payload(
     task_id: str,
     processing_time: str,
     inner_results: Sequence[Mapping[str, Any]],
+    info: Optional[str] = None,
 ) -> Dict[str, Any]:
     _str(status, "callback.status")
     _str(task_id, "callback.taskId")
     _str(processing_time, "callback.processingTime")
-    return {
+    payload = {
         "status": status,
         "taskId": task_id,
         "processingTime": processing_time,
         "result": json.dumps(list(inner_results), ensure_ascii=False, separators=(",", ":")),
     }
+    if info is not None:
+        payload["info"] = info
+    return payload
 
 
-def build_failure_callback(*, task_id: str, processing_time: str = "0ms") -> Dict[str, Any]:
+def build_failure_callback(*, task_id: str, processing_time: str = "0ms",
+                           info: Optional[str] = None) -> Dict[str, Any]:
     return build_callback_payload(
         status="failed",
         task_id=task_id,
         processing_time=processing_time,
         inner_results=[],
+        info=info,
     )

@@ -1,6 +1,8 @@
 from __future__ import annotations
 import os
 import time
+import threading
+from copy import deepcopy
 from typing import Any, Dict, Mapping, Optional, Sequence
 import httpx
 from rds_http_interface_package.planner_config import rds_base_url as configured_rds_base_url
@@ -14,6 +16,13 @@ except ImportError:  # imported as rds_http_interface_package.* from the repo ro
 class ResultCallbackError(RuntimeError):
     pass
 
+_CALLBACK_PAYLOADS: Dict[str, Dict[str, Any]] = {}
+_CALLBACK_LOCK = threading.RLock()
+
+
+def planning_failure_info(exc: BaseException) -> str:
+    return f"规划失败：{exc}；请检查相关机器人任务、地图站点及禁行配置"
+
 def callback_result(
     *,
     task_id: str,
@@ -22,6 +31,7 @@ def callback_result(
     processing_time: str,
     expected_robot_ids=None,
     status: str = "success",
+    info: Optional[str] = None,
     rds_base_url: Optional[str] = None,
     timeout_seconds: float = 5.0,
     max_attempts: int = 1,
@@ -43,17 +53,27 @@ def callback_result(
         task_id=task_id,
         processing_time=processing_time,
         inner_results=inner_results,
+        info=info,
     )
+    return send_callback_payload(
+        payload, rds_base_url=rds_base_url, timeout_seconds=timeout_seconds,
+        max_attempts=max_attempts, client=client,
+    )
+
+
+def send_callback_payload(
+    payload: Mapping[str, Any], *, rds_base_url: Optional[str] = None,
+    timeout_seconds: float = 5.0, max_attempts: int = 1,
+    client: Optional[httpx.Client] = None,
+) -> Dict[str, Any]:
+    # A retry must resend the first submitted result, including its elapsed time.
+    with _CALLBACK_LOCK:
+        payload = deepcopy(_CALLBACK_PAYLOADS.setdefault(payload["taskId"], deepcopy(dict(payload))))
     trace_step(
         "→ 2.3.5 POST /pathPlanning/getPathPlanningTask",
         ok=None,
-        taskId=task_id,
-        status=status,
-        robots=[
-            str(item.get("robotName"))
-            for item in inner_results
-            if isinstance(item, Mapping) and item.get("robotName")
-        ],
+        taskId=payload["taskId"],
+        status=payload["status"],
     )
     base = (rds_base_url or os.getenv("RDS_BASE_URL", configured_rds_base_url())).rstrip("/")
     if not base:

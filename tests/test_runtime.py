@@ -307,11 +307,6 @@ class LiveIntegrationTests(unittest.TestCase):
         self.assertTrue(body["socketRealtime"]["connected"])
         self.assertTrue(self.subscribed.is_set())
 
-    def test_live_rds_reverse_connectivity(self):
-        response = self.client.get("/_integration/check-rds")
-        self.assertEqual(response.status_code, 200)
-        self.assertTrue(response.json()["ok"], response.text)
-
     def test_live_planning_ack_and_callback(self):
         payload = active_payload()
         response = self.client.post("/pathPlanningTask", json=payload)

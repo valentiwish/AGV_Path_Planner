@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Any, Callable, Dict, Mapping, Optional
 from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from astar_module import NoPathError
 from rds_http_interface_package.planner_config import rds_base_url as configured_rds_base_url
 from interface_logging import (
@@ -20,7 +21,7 @@ from interface_logging import (
     steps_summary,
     trace_summary,
 )
-from interface_result_callback import callback_result
+from rds_http_interface_package.interface_result_callback import callback_result, planning_failure_info, send_callback_payload
 from rds_http_interface_package.rms_conversion_layer import (
     ContractError,
     RMSInputError,
@@ -228,28 +229,17 @@ def _run_job(task_id: str) -> None:
         )
         _set_job(task_id, state="FAILED", error=f"{type(exc).__name__}: {exc}")
         from astar_module import NoPathError
-        if isinstance(exc, NoPathError) and _NO_PATH_HOOK is not None:
-            _NO_PATH_HOOK(task_id, internal, payload)
-
         rds_base_url = os.getenv("RDS_BASE_URL", configured_rds_base_url())
         if os.getenv("RDS_CALLBACK_DISABLED", "0") != "1" and rds_base_url:
             # Failure callback is still parseable and taskId-correlated.
             try:
-                from interface_result_callback import ResultCallbackError
-                import httpx
-                failure = build_failure_callback(task_id=task_id, processing_time=f"{elapsed_ms}ms")
-                trace.mark("→ 2.3.5 发送失败回调", ok=None, taskId=task_id, status="failed")
-                with httpx.Client(timeout=5.0) as client:
-                    response = client.post(
-                        rds_base_url.rstrip("/") + "/pathPlanning/getPathPlanningTask",
-                        json=failure,
-                    )
-                trace.mark(
-                    "← 2.3.5 应答",
-                    ok=200 <= response.status_code < 300,
-                    http=response.status_code,
+                failure = build_failure_callback(
+                    task_id=task_id, processing_time=f"{elapsed_ms}ms",
+                    info=planning_failure_info(exc),
                 )
-                _set_job(task_id, failure_callback_http=response.status_code)
+                trace.mark("→ 2.3.5 发送失败回调", ok=None, taskId=task_id, status="failed")
+                response = send_callback_payload(failure, rds_base_url=rds_base_url)
+                _set_job(task_id, failure_callback_http=response["httpStatus"])
             except Exception as callback_exc:
                 trace.mark(
                     "← 2.3.5 应答", ok=False,
@@ -258,6 +248,8 @@ def _run_job(task_id: str) -> None:
                 _set_job(task_id, failure_callback_error=f"{type(callback_exc).__name__}: {callback_exc}")
         else:
             trace.mark("2.3.5 失败回调跳过", ok=False, reason="RDS 回调被禁用或未配置")
+        if isinstance(exc, NoPathError) and _NO_PATH_HOOK is not None:
+            _NO_PATH_HOOK(task_id, internal, payload)
         trace.set_result(
             trace_summary(
                 "2.3.2", False, http=200, duration_ms=elapsed_ms,
@@ -303,7 +295,7 @@ async def path_planning_task(request: Request) -> Dict[str, Any]:
             trace_summary("2.3.2", False, http=400, detail=f"输入校验失败 | {str(exc)[:160]}")
         )
         trace.emit(level=30)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(status_code=400, content={"status": "failed", "info": planning_failure_info(exc)})
     except Exception as exc:
         trace.mark(
             "输入校验异常", ok=False, error=f"invalid JSON: {exc}",
@@ -313,7 +305,7 @@ async def path_planning_task(request: Request) -> Dict[str, Any]:
             trace_summary("2.3.2", False, http=400, detail="输入校验异常 | invalid JSON")
         )
         trace.emit(level=30)
-        raise HTTPException(status_code=400, detail=f"invalid JSON: {exc}") from exc
+        return JSONResponse(status_code=400, content={"status": "failed", "info": f"请求 JSON 无法解析：{exc}；请检查请求格式"})
 
     trace.mark("输入校验通过", ok=True)
     trace.set_request_summary(_summarize_active_payload(payload))

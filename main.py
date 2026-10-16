@@ -1,16 +1,12 @@
 ﻿# main.py
-import os
-import json
 from collections import defaultdict
 from rds_http_interface_package.planner_settings import NODE_STAY_TIME
 
-from rds_http_interface_package.rms_conversion_layer import to_internal_active, to_internal_realtime
 from astar_module import AStarPlanner, NoPathError
 from conflict_module import ConflictDetector, ConflictType
 from replaning import AGVReplanner, AGVState
 from timeline_engine import TimelineEngine, parse_replan_semantics
 from output_module import OutputModule
-from animation_module import AnimationModule
 from algorithm_logging import algorithm_log
 from replan_logging import replan_active_log
 
@@ -25,105 +21,20 @@ def group_tasks_by_release_time(tasks_data):
     return [(rt, batches[rt]) for rt in sorted(batches.keys())]
 
 
-def process_realtime_snapshot(
-        payload,
-        safety_interval: float = 2.0,
-        node_stay_time: float = NODE_STAY_TIME,
-        occupy_ahead: int = 2,
-        apply_replan: bool = False,
-):
-    """Run the algorithm-side realtime calibration/detection flow for RMS 2.3.3 data.
-
-    This is intentionally not an HTTP handler and does not adapt the output
-    callback.  It only turns the RMS realtime snapshot into the existing
-    timeline/conflict/replan pipeline.
-    """
-    realtime_input = to_internal_realtime(
-        payload,
-        snapshot_received_at=None,
-        node_stay_time=node_stay_time,
-    )
-    agv_infos = realtime_input.build_timeline_agv_infos()
-
-    shared_timeline = TimelineEngine(realtime_input.map_data, occupy_ahead=occupy_ahead)
-    shared_timeline.build_initial(agv_infos, node_stay_time=node_stay_time)
-
-    detector = ConflictDetector(
-        realtime_input.map_data,
-        occupy_ahead=occupy_ahead,
-        timeline_engine=shared_timeline
-    )
-    region_index = detector.export_region_index() if hasattr(detector, "export_region_index") else {}
-
-    replanner = AGVReplanner(
-        realtime_input.map_data,
-        safety_interval=safety_interval,
-        node_stay_time=node_stay_time,
-        timeline_engine=shared_timeline,
-        region_index=region_index
-    )
-    replanner.set_elevator_state_by_agv_id(realtime_input.elevator_state_by_agv_id)
-
-    states = {
-        int(info["id"]): AGVState(
-            agv_id=int(info["id"]),
-            path=list(info.get("path", [])),
-            speed=float(info.get("speed", 1.0)),
-            original_path=list(info.get("original_path", info.get("path", []))),
-        )
-        for info in agv_infos
-    }
-
-    conflicts = detector.detect_conflicts(
-        all_paths=[info["path"] for info in agv_infos],
-        agv_speeds=[info["speed"] for info in agv_infos],
-        agv_ids=[info["id"] for info in agv_infos],
-        safety_interval=safety_interval,
-        node_stay_time=node_stay_time,
-        rebuild_timeline=False,
-    )
-
-    replan_results = []
-    if apply_replan and conflicts:
-        replan_results = replanner.replan_all(conflicts, states)
-        if replan_results:
-            shared_timeline.apply_replan_results(replan_results, default_node_stay_time=node_stay_time)
-
-    return {
-        "realtime_input": realtime_input,
-        "timeline_engine": shared_timeline,
-        "conflicts": conflicts,
-        "suppressed_conflicts": detector.get_suppressed_conflicts(),
-        "needs_replan": bool(conflicts),
-        "replan_results": replan_results,
-        "runtime_status_warnings": dict(realtime_input.realtime_blocked_status_by_agv_id),
-    }
 
 
 def main(
         max_iters: int = 8,
-        enable_animation: bool = True,
-        rms_request_path: str = None,
         enable_output: bool = True,
         internal_planning_input=None,
-        animation_video_path=None,
-        show_animation=True,
-        video_fps=20,
         node_stay_time=NODE_STAY_TIME,
         planning_source="active",
         fixed_agv_infos=None,
 ):
     # 1) 输入
     if internal_planning_input is None:
-        if rms_request_path is None:
-            raise ValueError(
-                "Planning input is required; start the HTTP service with start_path_planner.ps1"
-            )
-        with open(rms_request_path, "r", encoding="utf-8") as file:
-            internal_planning_input = to_internal_active(json.load(file))
-        robots_data, tasks_data, map_data = internal_planning_input.as_planner_tuple()
-    else:
-        robots_data, tasks_data, map_data = internal_planning_input.as_planner_tuple()
+        raise ValueError("Validated planning input is required; start the HTTP service with start_path_planner.ps1")
+    robots_data, tasks_data, map_data = internal_planning_input.as_planner_tuple()
 
     # 2) 机器人-任务映射
     task_to_robot = {}
@@ -238,8 +149,14 @@ def main(
                 else:
                     from rms_execution_timeline import find_path_avoiding_idle_regions
                     path, cost, explored = find_path_avoiding_idle_regions(map_data, task, planner)
-            except NoPathError:
-                raise
+            except NoPathError as exc:
+                names = map_data.get('node_names', [])
+                start_name = names[task['start']] if 0 <= task['start'] < len(names) else task['start']
+                goal_name = names[task['goal']] if 0 <= task['goal'] < len(names) else task['goal']
+                raise NoPathError(
+                    f"机器人 {task.get('rms_robot_name', agv_id)} 从 "
+                    f"{start_name} 到 {goal_name} 不可达：{exc}"
+                ) from exc
             except Exception as e:
                 print(f"[WARN] AGV {agv_id} 任务 {task_id} 规划失败: {e}")
                 continue
@@ -561,27 +478,6 @@ def main(
             output.print_agv_final_paths_with_iteration_details()
 
     # 9) 动画演示
-    if enable_animation:
-        anim = AnimationModule(
-            map_data=map_data,
-            tasks_data=tasks_data,
-            path_results=path_results,
-            agv_to_task=agv_to_task,
-            conflicts=final_conflicts,
-            replan_results=final_replan_results,
-            iteration_logs=iteration_logs,
-            timeline_engine=shared_timeline,
-            dt=0.2
-        )
-        if animation_video_path is None:
-            animation_video_path = os.path.join(
-                os.path.dirname(__file__), "simulation_outputs", "planning_simulation.mp4"
-            )
-        anim.show(
-            video_path=animation_video_path,
-            fps=video_fps,
-            display=show_animation,
-        )
 
     # The active-planning algorithm above is unchanged.  Returning its final
     # state provides an explicit, debugger-safe hand-off to realtime execution.
@@ -623,7 +519,6 @@ def main(
         },
         "task_queues": map_data.get("rms_context", {}).get("nav_task_queue_map", {}),
         "planning_time_context": planning_time_context,
-        "input_path": os.path.abspath(rms_request_path) if rms_request_path else None,
     }
 
 
@@ -631,7 +526,6 @@ def run_planning_internal(internal_planning_input, task_id, original_payload):
     """HTTP-facing in-memory facade for an already validated active request."""
     return main(
         max_iters=100,
-        enable_animation=False,
         enable_output=False,
         internal_planning_input=internal_planning_input,
     )
