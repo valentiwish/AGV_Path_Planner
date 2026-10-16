@@ -1,0 +1,106 @@
+from __future__ import annotations
+import os
+import time
+from typing import Any, Dict, Mapping, Optional, Sequence
+import httpx
+from rds_http_interface_package.planner_config import rds_base_url as configured_rds_base_url
+from rds_http_interface_package.rms_conversion_layer import build_callback_payload, validate_algorithm_results
+
+try:  # imported as a top-level module (service runs inside the package dir)
+    from interface_logging import trace_step
+except ImportError:  # imported as rds_http_interface_package.* from the repo root
+    from rds_http_interface_package.interface_logging import trace_step
+
+class ResultCallbackError(RuntimeError):
+    pass
+
+def callback_result(
+    *,
+    task_id: str,
+    active_payload: Mapping[str, Any],
+    inner_results: Sequence[Mapping[str, Any]],
+    processing_time: str,
+    expected_robot_ids=None,
+    status: str = "success",
+    rds_base_url: Optional[str] = None,
+    timeout_seconds: float = 5.0,
+    max_attempts: int = 1,
+    client: Optional[httpx.Client] = None,
+) -> Dict[str, Any]:
+    if status == "success":
+        try:
+            validate_algorithm_results(active_payload, inner_results, expected_robot_ids)
+        except Exception as exc:
+            trace_step(
+                "输出结果契约校验失败",
+                ok=False,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            raise
+        trace_step("输出结果契约校验通过", ok=True, robots=len(inner_results))
+    payload = build_callback_payload(
+        status=status,
+        task_id=task_id,
+        processing_time=processing_time,
+        inner_results=inner_results,
+    )
+    trace_step(
+        "→ 2.3.5 POST /pathPlanning/getPathPlanningTask",
+        ok=None,
+        taskId=task_id,
+        status=status,
+        robots=[
+            str(item.get("robotName"))
+            for item in inner_results
+            if isinstance(item, Mapping) and item.get("robotName")
+        ],
+    )
+    base = (rds_base_url or os.getenv("RDS_BASE_URL", configured_rds_base_url())).rstrip("/")
+    if not base:
+        raise ResultCallbackError("RDS_BASE_URL is not configured")
+    attempts = max(1, int(max_attempts))
+    owns_client = client is None
+    client = client or httpx.Client(timeout=timeout_seconds)
+    last_error = None
+    try:
+        for attempt in range(1, attempts + 1):
+            try:
+                response = client.post(base + "/pathPlanning/getPathPlanningTask", json=payload)
+                if 200 <= response.status_code < 300:
+                    try:
+                        body = response.json()
+                    except Exception as exc:
+                        raise ResultCallbackError("RDS callback returned non-JSON body") from exc
+                    if body.get("code") == 200:
+                        trace_step(
+                            "← 2.3.5 应答",
+                            ok=True,
+                            http=response.status_code,
+                            code=body.get("code"),
+                            attempts=attempt,
+                        )
+                        return {
+                            "httpStatus": response.status_code,
+                            "body": body,
+                            "attempt": attempt,
+                            "payload": payload,
+                        }
+                    raise ResultCallbackError(f"RDS business rejection: {body}")
+                if response.status_code < 500:
+                    raise ResultCallbackError(
+                        f"non-retryable callback rejection HTTP {response.status_code}: {response.text[:500]}"
+                    )
+                last_error = ResultCallbackError(
+                    f"retryable callback HTTP {response.status_code}: {response.text[:500]}"
+                )
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                last_error = exc
+            if attempt < attempts:
+                time.sleep(min(0.5 * (2 ** (attempt - 1)), 2.0))
+        raise ResultCallbackError(f"result callback failed after {attempts} attempts: {last_error}")
+    except ResultCallbackError as exc:
+        trace_step("← 2.3.5 应答", ok=False, error=str(exc))
+        raise
+    finally:
+        if owns_client:
+            client.close()
