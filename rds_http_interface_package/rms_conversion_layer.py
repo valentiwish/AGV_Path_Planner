@@ -291,7 +291,9 @@ class _RMSInternalBuilder:
         if self.default_speed <= 0:
             raise RMSInputError("default_speed must be greater than zero")
 
-    def _normalize_edges(self, values: Sequence[Any]):
+    def _normalize_edges(self, values: Sequence[Any], agents: Sequence[Any] = ()):
+        """复制并转换路径；SM 虚拟边复用确定的节点分组，非法输入抛出 ContractError。"""
+        values = _normalized_path_list(list(values), agents=agents)
         edges: List[Dict[str, Any]] = []
         node_keys: List[Tuple[str, str]] = []
         seen_nodes = set()
@@ -720,6 +722,7 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
             planning_time_context: Optional[PlanningTimeContext] = None,
             node_stay_time: Optional[float] = None,
     ) -> InternalRealtimeInput:
+        """转换实时状态与 SM 虚拟拓扑；保留组、任务和锁身份，非法输入抛出 RMSInputError 或 ContractError。"""
         root = self._object(payload, "request")
         if "data" not in root:
             raise RMSInputError("request.data is required by the RMS contract")
@@ -740,7 +743,7 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
             data.get("robotForElevatorFSMMap", {}), "data.robotForElevatorFSMMap"
         )
 
-        normalized_edges, node_keys = self._normalize_edges(path_list)
+        normalized_edges, node_keys = self._normalize_edges(path_list, agents)
         map_data = self._build_map(normalized_edges, node_keys)
         diagnostics: List[str] = []
         stay_time = self.default_node_stay_time if node_stay_time is None else self._finite_number(
@@ -1622,8 +1625,102 @@ def _parse_json_text(value: Any, path: str, expected_type: type) -> Any:
     return parsed
 
 
-def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float]]:
-    edges = _arr(path_list, "data.pathList")
+def _normalized_path_list(path_list: Any, *, agents: Any = ()) -> List[Dict[str, Any]]:
+    """校验路径并返回独立副本，仅为不同 SM 点间的缺省分组虚拟边补内部归属。
+
+    普通段仍要求非空字符串 groupName；SM 虚拟段允许缺失、null 或空文本。
+    归属来自已有拓扑端点和明确的 SM Agent 端点，同一虚拟连通分量不得跨越
+    冲突分组。无归属的孤立分量使用不会与真实组重名的内部组，不改写线上报文。
+    字段、长度或归属非法时抛出 ContractError，不修改调用方容器。
+    """
+    result: List[Dict[str, Any]] = []
+    station_groups: Dict[str, set[str]] = {}
+    adjacency: Dict[str, set[str]] = {}
+    pending: List[int] = []
+    used_groups: set[str] = set()
+    for i, raw in enumerate(_arr(path_list, "data.pathList")):
+        path = f"data.pathList[{i}]"
+        edge = dict(_obj(raw, path))
+        start = _str(edge.get("startPoint"), f"{path}.startPoint")
+        end = _str(edge.get("endPoint"), f"{path}.endPoint")
+        is_virtual = (
+            start != end and len(start) > 2 and len(end) > 2
+            and start.upper().startswith("SM") and end.upper().startswith("SM")
+        )
+        expected = ("groupName", "startPoint", "endPoint", "curveLength")
+        # 只允许真正的 SM 纵向段省略分组，不把普通段或等待自环混入豁免。
+        if is_virtual and "groupName" not in edge:
+            expected = ("startPoint", "endPoint", "curveLength")
+        _exact_keys(edge, expected, path)
+        _finite(edge.get("curveLength"), f"{path}.curveLength", nonnegative=True)
+        raw_group = edge.get("groupName")
+        missing_group = raw_group is None or (
+            isinstance(raw_group, str) and not raw_group.strip()
+        )
+        if is_virtual and missing_group:
+            pending.append(i)
+            adjacency.setdefault(start, set()).add(end)
+            adjacency.setdefault(end, set()).add(start)
+        else:
+            group = _str(raw_group, f"{path}.groupName")
+            used_groups.add(group)
+            station_groups.setdefault(start, set()).add(group)
+            station_groups.setdefault(end, set()).add(group)
+        result.append(edge)
+
+    # 只有拓扑未声明归属的 SM 点才使用 Agent 作为证据，避免覆盖真实地图身份。
+    agent_groups: Dict[str, set[str]] = {}
+    if isinstance(agents, (list, tuple)):
+        for agent in agents:
+            if not isinstance(agent, Mapping):
+                continue
+            group = agent.get("groupName")
+            if not isinstance(group, str) or not group.strip():
+                continue
+            used_groups.add(group)
+            for key in ("startPoint", "endPoint"):
+                station = agent.get(key)
+                if isinstance(station, str) and station in adjacency and station not in station_groups:
+                    agent_groups.setdefault(station, set()).add(group)
+
+    resolved: Dict[str, str] = {}
+    for root in adjacency:
+        if root in resolved:
+            continue
+        component: set[str] = set()
+        frontier = [root]
+        groups: set[str] = set()
+        while frontier:
+            station = frontier.pop()
+            if station in component:
+                continue
+            component.add(station)
+            groups.update(station_groups.get(station, agent_groups.get(station, set())))
+            frontier.extend(adjacency[station] - component)
+        if len(groups) > 1:
+            raise ContractError(
+                "SM virtual segment group is ambiguous: "
+                f"stations={sorted(component)}, groups={sorted(groups)}"
+            )
+        if groups:
+            group = next(iter(groups))
+        else:
+            # 孤立的配置边不能导致普通导航失败，也不能伪造到真实分组的连接。
+            suffix = len(resolved)
+            group = f"__rms_isolated_sm_{suffix}__"
+            while group in used_groups:
+                suffix += 1
+                group = f"__rms_isolated_sm_{suffix}__"
+            used_groups.add(group)
+        resolved.update((station, group) for station in component)
+    for i in pending:
+        result[i]["groupName"] = resolved[result[i]["startPoint"]]
+    return result
+
+
+def _validate_path_list(path_list: Any, *, agents: Any = ()) -> Dict[Tuple[str, str, str], List[float]]:
+    """严格校验普通路径，解析 SM 虚拟段归属并返回有向边长度表；非法时抛出 ContractError。"""
+    edges = _normalized_path_list(path_list, agents=agents)
     topology: Dict[Tuple[str, str, str], List[float]] = {}
     for i, raw in enumerate(edges):
         edge = _obj(raw, f"data.pathList[{i}]")
@@ -1834,12 +1931,15 @@ def _validate_forbidden_area(raw: Any) -> None:
 
 
 def _normalize_forbidden_paths_for_processing(payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """Add an unambiguous groupName for the current core converter.
+    """为内部转换副本补齐 SM 虚拟边与禁行边分组，保留原始报文和禁行约束。
 
     Contract v2.0 examples permit forbidden paths with an omitted/null groupName.
     The existing matrix converter is group-aware and requires it internally.
     """
     value = deepcopy(payload)
+    value["data"]["pathList"] = _normalized_path_list(
+        value["data"]["pathList"], agents=value["data"].get("agents", [])
+    )
     # The target DTO permits nullable control-area text fields, while the
     # existing core parser expects areaContainPoints to decode as an array.
     # Normalize only the internal copy; rms_context retains the original wire data.
@@ -1892,7 +1992,7 @@ def _validate_common(payload: Mapping[str, Any], expected_fields: Sequence[str])
     data = dict(data)
     data.setdefault("robotForElevatorFSMMap", {})
     _exact_keys(data, expected_fields, "request.data")
-    _validate_path_list(data.get("pathList"))
+    _validate_path_list(data.get("pathList"), agents=data.get("agents", []))
     _validate_agents(data.get("agents"))
     _validate_control_areas(data.get("controlAreas"))
     _validate_step_map(data.get("navTaskQueueMap"), "data.navTaskQueueMap")
@@ -1981,7 +2081,7 @@ def to_internal_active(
     wire_data = deepcopy(payload["data"])
     data = _normalize_realtime_for_current_converter(payload)["data"]
     converter = RMSRealtimeSnapshotConverter(default_speed=default_speed)
-    normalized_edges, node_keys = converter._normalize_edges(data["pathList"])
+    normalized_edges, node_keys = converter._normalize_edges(data["pathList"], data["agents"])
     map_data = converter._build_map(normalized_edges, node_keys)
     diagnostics: List[str] = []
     normalized_control_areas = converter._apply_full_control_areas(
@@ -2178,12 +2278,10 @@ def to_internal_realtime(
 
 
 def _topology_tables(active_payload: Mapping[str, Any]):
+    """以同一 SM 归属规则构造输出校验拓扑及禁行集合，非法输入抛出 ContractError。"""
     validate_active_envelope(active_payload)
     data = active_payload["data"]
-    edge_lengths: Dict[Tuple[str, str, str], List[float]] = {}
-    for edge in data["pathList"]:
-        key = (str(edge["groupName"]), str(edge["startPoint"]), str(edge["endPoint"]))
-        edge_lengths.setdefault(key, []).append(float(edge["curveLength"]))
+    edge_lengths = _validate_path_list(data["pathList"], agents=data["agents"])
     forbidden_points = set(map(str, data["forbiddenArea"]["forbiddenPoints"]))
     forbidden_edges = {
         (
