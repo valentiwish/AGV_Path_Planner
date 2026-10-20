@@ -281,6 +281,33 @@ class InternalRealtimeInput:
             )
 
 
+def _edge_node_keys(edge):
+    """Virtual connections keep the native group of each endpoint."""
+    return ((edge.get('_from_group', edge['groupName']), edge['startPoint']),
+            (edge.get('_to_group', edge['groupName']), edge['endPoint']))
+
+
+def _elevator_group_access(edges):
+    """Group aliases are available only through explicitly supplied virtual edges."""
+    links = {}
+    for edge in edges:
+        source, target = _edge_node_keys(edge)
+        links.setdefault(source[0], set())
+        links.setdefault(target[0], set())
+        if edge['groupName'] is None:
+            links[source[0]].add(target[0])
+    access = {}
+    for group in links:
+        reached, pending = {group}, [group]
+        while pending:
+            for target in links[pending.pop()]:
+                if target not in reached:
+                    reached.add(target)
+                    pending.append(target)
+        access[group] = reached
+    return access
+
+
 class _RMSInternalBuilder:
     """Shared builders for the v2 ten-field and nine-field converters."""
 
@@ -299,9 +326,16 @@ class _RMSInternalBuilder:
         for index, raw in enumerate(values):
             path = f"data.pathList[{index}]"
             edge = self._object(raw, path)
-            group = self._required_string(edge.get("groupName"), f"{path}.groupName")
             start = self._required_string(edge.get("startPoint"), f"{path}.startPoint")
             end = self._required_string(edge.get("endPoint"), f"{path}.endPoint")
+            group = edge.get('groupName')
+            virtual = group is None or isinstance(group, str) and not group.strip()
+            if virtual:
+                if not (start.startswith('SM') and end.startswith('SM') and start != end):
+                    raise RMSInputError(f'{path}: only distinct SM endpoints may omit groupName')
+                group = None
+            else:
+                group = self._required_string(group, f"{path}.groupName")
             length = self._finite_number(edge.get("curveLength"), f"{path}.curveLength")
             if length < 0:
                 raise RMSInputError(f"{path}.curveLength must be non-negative")
@@ -313,10 +347,22 @@ class _RMSInternalBuilder:
                 "curveLength": length,
             }
             edges.append(normalized)
-            for key in ((group, start), (group, end)):
-                if key not in seen_nodes:
-                    seen_nodes.add(key)
-                    node_keys.append(key)
+            if not virtual:
+                for key in ((group, start), (group, end)):
+                    if key not in seen_nodes:
+                        seen_nodes.add(key)
+                        node_keys.append(key)
+
+        groups_by_name = defaultdict(set)
+        for group, station in node_keys:
+            groups_by_name[station].add(group)
+        for edge in edges:
+            if edge['groupName'] is None:
+                for field, group_field in (('startPoint', '_from_group'), ('endPoint', '_to_group')):
+                    groups = groups_by_name[edge[field]]
+                    if len(groups) != 1:
+                        raise RMSInputError(f"elevator endpoint {edge[field]} must identify one existing grouped station")
+                    edge[group_field] = next(iter(groups))
 
         return edges, node_keys
 
@@ -333,8 +379,9 @@ class _RMSInternalBuilder:
             start = edge["startPoint"]
             end = edge["endPoint"]
             length = edge["curveLength"]
-            source = node_id_by_key[(group, start)]
-            target = node_id_by_key[(group, end)]
+            source_key, target_key = _edge_node_keys(edge)
+            source = node_id_by_key[source_key]
+            target = node_id_by_key[target_key]
 
             # The legacy solver stores one weight per directed pair.  RMS may
             # repeat an edge, so retain every wire edge in topology_edges while
@@ -360,6 +407,13 @@ class _RMSInternalBuilder:
         unambiguous_names = {
             station: ids[0] for station, ids in node_ids_by_name.items() if len(ids) == 1
         }
+        if any(edge['groupName'] is None for edge in edges):
+            # Aliases point to existing node IDs, never to duplicated nodes.
+            # The directed adjacency matrix still requires an actual edge.
+            for group, accessible in _elevator_group_access(edges).items():
+                for native_group, station in node_keys:
+                    if native_group in accessible:
+                        node_id_by_key.setdefault((group, station), node_id_by_key[(native_group, station)])
         positions = self._build_topology_layout(node_count, topology_edges)
 
         return {
@@ -1627,14 +1681,23 @@ def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float
     topology: Dict[Tuple[str, str, str], List[float]] = {}
     for i, raw in enumerate(edges):
         edge = _obj(raw, f"data.pathList[{i}]")
-        _exact_keys(edge, ("groupName", "startPoint", "endPoint", "curveLength"), f"data.pathList[{i}]")
-        group = _str(edge.get("groupName"), f"data.pathList[{i}].groupName")
         start = _str(edge.get("startPoint"), f"data.pathList[{i}].startPoint")
         end = _str(edge.get("endPoint"), f"data.pathList[{i}].endPoint")
+        group = edge.get('groupName')
+        virtual = group is None or isinstance(group, str) and not group.strip()
+        if virtual and start.startswith('SM') and end.startswith('SM') and start != end:
+            expected = ("startPoint", "endPoint", "curveLength") + (("groupName",) if 'groupName' in edge else ())
+            _exact_keys(edge, expected, f"data.pathList[{i}]")
+            group = None
+        else:
+            _exact_keys(edge, ("groupName", "startPoint", "endPoint", "curveLength"), f"data.pathList[{i}]")
+            group = _str(group, f"data.pathList[{i}].groupName")
         length = _finite(edge.get("curveLength"), f"data.pathList[{i}].curveLength", nonnegative=True)
         topology.setdefault((group, start, end), []).append(length)
     station_groups: Dict[str, set[str]] = {}
     for group, start, end in topology:
+        if group is None:
+            continue
         station_groups.setdefault(start, set()).add(group)
         station_groups.setdefault(end, set()).add(group)
     ambiguous = {station: sorted(groups) for station, groups in station_groups.items() if len(groups) > 1}
@@ -1643,7 +1706,15 @@ def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float
             "station IDs must be globally unique across participating groups: "
             + ", ".join(f"{station}={groups}" for station, groups in sorted(ambiguous.items()))
         )
-    return topology
+    resolved = {}
+    for (group, start, end), lengths in topology.items():
+        if group is None:
+            for station in (start, end):
+                if len(station_groups.get(station, set())) != 1:
+                    raise ContractError(f'elevator endpoint {station} must identify one existing grouped station')
+            group = next(iter(station_groups[start]))
+        resolved.setdefault((group, start, end), []).extend(lengths)
+    return resolved
 
 
 def _validate_agents(agents_raw: Any) -> Dict[str, Dict[str, Any]]:
@@ -2180,23 +2251,22 @@ def to_internal_realtime(
 def _topology_tables(active_payload: Mapping[str, Any]):
     validate_active_envelope(active_payload)
     data = active_payload["data"]
+    native_lengths = _validate_path_list(data['pathList'])
+    edges, _ = _RMSInternalBuilder()._normalize_edges(data['pathList'])
+    access = _elevator_group_access(edges)
     edge_lengths: Dict[Tuple[str, str, str], List[float]] = {}
-    for edge in data["pathList"]:
-        key = (str(edge["groupName"]), str(edge["startPoint"]), str(edge["endPoint"]))
-        edge_lengths.setdefault(key, []).append(float(edge["curveLength"]))
+    for (native_group, start, end), lengths in native_lengths.items():
+        for group, accessible in access.items():
+            if native_group in accessible:
+                edge_lengths[(group, start, end)] = list(lengths)
     forbidden_points = set(map(str, data["forbiddenArea"]["forbiddenPoints"]))
-    forbidden_edges = {
-        (
-            _resolve_forbidden_group(
-                edge,
-                edge_lengths,
-                f"data.forbiddenArea.forbiddenPaths[{i}]",
-            ),
-            str(edge["startPoint"]),
-            str(edge["endPoint"]),
-        )
-        for i, edge in enumerate(data["forbiddenArea"]["forbiddenPaths"])
-    }
+    forbidden_edges = set()
+    for i, edge in enumerate(data['forbiddenArea']['forbiddenPaths']):
+        native_group = _resolve_forbidden_group(edge, native_lengths,
+            f'data.forbiddenArea.forbiddenPaths[{i}]')
+        for group, accessible in access.items():
+            if native_group in accessible:
+                forbidden_edges.add((group, edge['startPoint'], edge['endPoint']))
     return edge_lengths, forbidden_points, forbidden_edges
 
 
@@ -2374,7 +2444,7 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
                 )
 
             gu, start = station(int(path[index]), group)
-            if gu != group:
+            if gu != group and map_data['node_id_by_group_and_name'].get((group, start)) != int(path[index]):
                 raise OutputSemanticError(f"{robot}: path uses group {gu}, expected {group}")
             wait_seconds = wait_duration(index)
             if wait_seconds > 1e-9:
@@ -2389,7 +2459,8 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
             if next_index >= len(path):
                 break
             gv, end = station(int(path[next_index]), group)
-            if gu != group or gv != group:
+            if ((gu != group and map_data['node_id_by_group_and_name'].get((group, start)) != int(path[index]))
+                    or (gv != group and map_data['node_id_by_group_and_name'].get((group, end)) != int(path[next_index]))):
                 raise OutputSemanticError(f"{robot}: path crosses incompatible group: {gu}/{gv}, expected {group}")
             key = (group, start, end)
             lengths = edge_lengths.get(key)
