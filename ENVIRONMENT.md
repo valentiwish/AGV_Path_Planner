@@ -1,22 +1,28 @@
 # 本机运行环境与自动化验证
 
-该工程使用项目目录中的 `.venv` 虚拟环境，Python 3.13.7。项目两个 requirements 文件中的全部依赖均已安装；未修改全局 Python、Anaconda、系统 PATH 或现场连接配置。
+该工程使用项目目录中的 `.venv` 虚拟环境，Python 3.13。`.venv` 不纳入 Git，clone / pull 不会安装 Python 或依赖；新电脑需要在首次启动时准备环境。`requirements.lock.txt` 记录依赖版本，不代表本机已经安装。
 
 ## 启动服务
 
-直接双击工程根目录中的 `start_path_planner.bat`。它会自动切换到工程目录、选用项目 `.venv` 并调用已有 PowerShell 启动脚本，无需手动激活环境。窗口显示运行日志；按 Ctrl+C 停止，关闭窗口也会结束前台服务。缺少环境、配置或启动失败时会显示错误并保留窗口。
+直接双击工程根目录中的 `start_path_planner.bat`。它会自动切换到工程目录，先运行 `setup_environment.ps1`，再用项目 `.venv` 启动服务，无需手动激活环境。
+
+首次启动优先使用 `py -3.13` 创建环境；如果没有可用的 Python 3.13，但已安装 `uv`，则由 uv 自动下载 Python 3.13.7 到项目 `.runtime`，再创建 `.venv`。两者都不可用时，会明确提示安装 Python 3.13（包含 py launcher）或 uv。首次下载需要网络及磁盘空间。Python 可从 https://www.python.org/downloads/windows/ 获取，uv 安装说明见 https://docs.astral.sh/uv/getting-started/installation/ 。
+
+环境创建后按 `requirements.lock.txt` 安装依赖并执行 `pip check`，仅成功后记录锁文件摘要。后续启动且锁文件未变时跳过安装；锁文件更新或安装中断后会重新安装。已有但不完整或版本错误的 `.venv` 会提示先移走该目录，避免自动覆盖。网络失败会显示下载错误，恢复网络后再次双击即可重试。若依赖被手动更改，可显式运行 `.\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt` 修复。
+
+窗口显示安装与运行日志；按 Ctrl+C 停止，关闭窗口也会结束前台服务。环境准备、配置或启动失败时显示错误并保留窗口。`.runtime` 与 `.venv` 均被 Git 忽略；不要将它们复制到其他路径或电脑，应该在目标目录重新创建。
 
 批处理优先使用已安装的 PowerShell 7，否则使用 Windows 自带的 PowerShell。PATH、UTF-8 和 ExecutionPolicy Bypass 仅用于启动进程，不修改系统设置。
 
-在 PowerShell 中进入工程目录，激活项目环境后运行已有启动脚本：
+在 PowerShell 中也可以先准备环境，再运行启动脚本（它固定使用项目解释器）：
 
 ```powershell
 Set-Location D:\Project\AGV_Path_Planner
-.\.venv\Scripts\Activate.ps1
+.\setup_environment.ps1
 .\start_path_planner.ps1
 ```
 
-启动脚本会从 `configs\runtime_config.json` 读取监听地址、端口、RDS 与 PusherGo 地址。在未激活该环境的终端中，`py` 默认使用的全局 Python 仍然缺少部分工程依赖。
+启动脚本会从 `configs\runtime_config.json` 读取监听地址、端口、RDS 与 PusherGo 地址。环境准备不会修改这些连接配置、全局 Python 或系统 PATH。
 
 不激活虚拟环境时，可直接调用项目解释器。下面的监听参数与当前配置一致；修改配置后需要同步更新参数：
 
@@ -34,17 +40,16 @@ Set-Location D:\Project\AGV_Path_Planner
 
 该脚本固定使用 `.venv`，无需激活环境，依次执行 `pip check` 和 Python 标准库 `unittest`。任何失败都会使脚本报错；测试输出保存在 `.test_artifacts\test-report-*.txt`，服务与算法日志也保存在 `.test_artifacts`。
 
-24 项测试覆盖依赖版本与导入、FFmpeg、源码语法、运行配置、最短路径/单向边/禁用节点、规划结果契约、实时快照版本与过期语义、HTTP 校验、服务生命周期，以及真实 Uvicorn + 本地模拟 RDS/PusherGo 的 WebSocket 订阅、主动规划、ACK 和 HTTP 结果回调。其中 3 项 Windows 批处理测试验证缺环境提示、解释器选择/失败退出码，以及从其他目录实际启动服务。测试使用动态回环端口，不向现场服务发送业务请求；临时服务在测试结束时停止。
+38 项测试覆盖依赖版本与导入、FFmpeg、源码语法、运行配置、最短路径/单向边/禁用节点、规划结果契约、虚拟 SM 分组、实时快照版本与过期语义、HTTP 校验、服务生命周期，以及真实 Uvicorn + 本地模拟 RDS/PusherGo 的 WebSocket 订阅、主动规划、ACK 和 HTTP 结果回调。其中 6 项 Windows 启动测试验证缺少准备脚本、环境准备失败阻止启动、缺少锁文件、保留不完整环境、解释器选择/失败退出码，以及从其他目录实际启动服务。测试使用动态回环端口，不向现场服务发送业务请求；临时服务在测试结束时停止。
 
 ## 重建环境
 
 `requirements.lock.txt` 记录本次已验证的全部直接和间接依赖版本。它是 Python 3.13 / Windows 下的 pip 版本快照，不包含文件哈希或跨平台解析结果。
 
-在尚未创建 `.venv` 的新工程副本中执行：
+在尚未创建 `.venv` 的新工程副本中执行（自动选择 py 或 uv）：
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt
+.\setup_environment.ps1
 .\run_tests.ps1
 ```
 

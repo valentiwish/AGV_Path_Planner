@@ -39,12 +39,51 @@ class LauncherTests(unittest.TestCase):
             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
             creationflags=subprocess.CREATE_NO_WINDOW)
 
-    def test_missing_environment_reports_error(self):
+    def test_missing_setup_reports_error(self):
         result = self.run_batch()
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assertIn("Project Python is missing", result.stdout)
+        self.assertIn("Missing environment setup script", result.stdout)
+
+    def add_setup(self, code=0):
+        (self.fixture / "setup_environment.ps1").write_text(
+            f"Write-Host 'SETUP_INVOKED'; exit {code}\n", encoding="utf-8")
+
+    def test_setup_failure_stops_launch(self):
+        self.add_setup(17)
+        (self.fixture / "configs").mkdir()
+        (self.fixture / "configs/runtime_config.json").write_text("{}")
+        (self.fixture / "start_path_planner.ps1").write_text("Write-Host 'UNEXPECTED_START'\n")
+        result = self.run_batch()
+        self.assertEqual(result.returncode, 17, result.stdout + result.stderr)
+        self.assertIn("SETUP_INVOKED", result.stdout)
+        self.assertNotIn("UNEXPECTED_START", result.stdout)
+
+    def run_setup(self):
+        shutil.copyfile(ROOT / "setup_environment.ps1", self.fixture / "setup_environment.ps1")
+        powershell = shutil.which("pwsh") or shutil.which("powershell")
+        return subprocess.run([powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
+            "-File", str(self.fixture / "setup_environment.ps1")], cwd=ROOT.parent,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
+            creationflags=subprocess.CREATE_NO_WINDOW)
+
+    def test_setup_rejects_missing_lock(self):
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("Dependency lock file is missing", result.stdout)
+        self.assertFalse((self.fixture / ".venv").exists())
+
+    def test_setup_preserves_incomplete_environment(self):
+        shutil.copyfile(ROOT / "requirements.lock.txt", self.fixture / "requirements.lock.txt")
+        (self.fixture / ".venv").mkdir()
+        marker = self.fixture / ".venv/keep.txt"
+        marker.write_text("preserve me")
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("existing .venv is incomplete", result.stdout)
+        self.assertEqual(marker.read_text(), "preserve me")
 
     def test_venv_selection_and_failure_exit_code(self):
+        self.add_setup()
         self.add_python()
         (self.fixture / "configs").mkdir()
         (self.fixture / "configs/runtime_config.json").write_text("{}")
@@ -57,11 +96,16 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("exited with code 23", result.stdout)
 
     def test_actual_batch_starts_service_from_another_directory(self):
+        shutil.copyfile(ROOT / "setup_environment.ps1", self.fixture / "setup_environment.ps1")
+        shutil.copyfile(ROOT / "requirements.lock.txt", self.fixture / "requirements.lock.txt")
         self.add_python()
-        # Junction exposes the already installed packages without reinstalling.
-        subprocess.run([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink", "/J",
-            str(self.fixture / ".venv/Lib"), str(ROOT / ".venv/Lib")],
-            capture_output=True, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        shutil.copyfile(ROOT / ".venv/.planner-requirements.sha256",
+                        self.fixture / ".venv/.planner-requirements.sha256")
+        # Share installed packages without junction privileges or network access.
+        packages = self.fixture / ".venv/Lib/site-packages"
+        packages.mkdir(parents=True)
+        (packages / "project-packages.pth").write_text(
+            str(ROOT / ".venv/Lib/site-packages") + "\n", encoding="utf-8")
         for source in ROOT.glob("*.py"):
             shutil.copyfile(source, self.fixture / source.name)
         package = self.fixture / "rds_http_interface_package"
