@@ -187,7 +187,7 @@ class ElevatorGroupTests(unittest.TestCase):
         payload = elevator_payload(True)
         payload["data"]["pathList"].append(
             {"groupName": "third-map", "startPoint": "SM1001", "endPoint": "X", "curveLength": 1.0})
-        with self.assertRaisesRegex(ContractError, "globally unique"):
+        with self.assertRaisesRegex(ContractError, "elevator endpoint SM1001 must identify one existing grouped station"):
             validate_active_envelope(payload)
 
     def test_cross_group_without_virtual_edge_is_rejected(self):

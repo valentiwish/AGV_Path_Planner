@@ -1700,12 +1700,6 @@ def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float
             continue
         station_groups.setdefault(start, set()).add(group)
         station_groups.setdefault(end, set()).add(group)
-    ambiguous = {station: sorted(groups) for station, groups in station_groups.items() if len(groups) > 1}
-    if ambiguous:
-        raise ContractError(
-            "station IDs must be globally unique across participating groups: "
-            + ", ".join(f"{station}={groups}" for station, groups in sorted(ambiguous.items()))
-        )
     resolved = {}
     for (group, start, end), lengths in topology.items():
         if group is None:
@@ -1856,7 +1850,7 @@ def _resolve_forbidden_group(
     topology: Mapping[Tuple[str, str, str], List[float]],
     path: str,
 ) -> str:
-    """Resolve the optional forbidden-edge group using globally unique station IDs."""
+    """Resolve the optional forbidden-edge group from matching topology edges."""
     start = _str(edge.get("startPoint"), f"{path}.startPoint")
     end = _str(edge.get("endPoint"), f"{path}.endPoint")
     raw_group = edge.get("groupName")
