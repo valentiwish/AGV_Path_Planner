@@ -39,9 +39,4 @@ Write-Host "RDS_CALLBACK_DISABLED = $(if ($NoCallback) {'1'} else {'0'})"
 Write-Host "listen              = $($Config.listenHost):$($Config.listenPort)"
 if ($LogFile) { Write-Host "log file            = $LogFile" }
 
-$ProjectPython = Join-Path $Root '.venv\Scripts\python.exe'
-if (-not (Test-Path -LiteralPath $ProjectPython)) {
-    throw 'Project environment is missing. Run setup_environment.ps1 or start_path_planner.bat first.'
-}
-& $ProjectPython -m uvicorn rds_http_interface_package.interface_server:app --app-dir "$Root\rds_http_interface_package" --host $Config.listenHost --port $Config.listenPort
-exit $LASTEXITCODE
+python -m uvicorn rds_http_interface_package.interface_server:app --app-dir "$Root\rds_http_interface_package" --host $Config.listenHost --port $Config.listenPort
