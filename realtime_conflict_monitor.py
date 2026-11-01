@@ -2425,10 +2425,12 @@ class RealtimeConflictMonitor:
             )
             diagnostics.extend(realtime_input.map_data.get("rms_context", {}).get("diagnostics", []) or [])
             candidate = getattr(self, '_replan_scope_candidate', None)
+            released_waits = candidate.get('released_waits', {}) if candidate else {}
             region_change_before = None
             if pending is None and candidate is not None:
                 self._replan_scope_candidate = None
-                if candidate['key_data'] == self._replan_key_data(payload, candidate['agv_ids']):
+                if (candidate['key_data'] == self._replan_key_data(payload, candidate['agv_ids'])
+                        and not any(point in payload['data']['lockedStations'] for point in released_waits)):
                     # Save the confirmed frame before RMS freezes the robots.
                     confirmed_payload = deepcopy(payload)
                     pending = self._notify_replan_start(
@@ -2664,6 +2666,7 @@ class RealtimeConflictMonitor:
                 resource_triggers = region_replan_triggers(
                     self, realtime_input, timeline, payload,
                     previous_areas=region_change_before,
+                    released_waits=released_waits,
                 )
                 conflicts.extend(resource_triggers)
                 diagnostics.extend('resource trigger: ' + trigger.description for trigger in resource_triggers)
@@ -2675,9 +2678,13 @@ class RealtimeConflictMonitor:
             if (conflicts or forbidden_conflicts or pending is not None) and self.execute_replan:
                 formal_started = pending is not None
                 diagnostics.append('planning phase: ' + ('FORMAL' if formal_started else 'ROBOT_SCOPE'))
+                planning_ids = pending['agv_ids'] if pending is not None else None
+                if (pending is None and not forbidden_conflicts and conflicts
+                        and all(c.description == 'WAIT_RESOURCE_RELEASED' for c in conflicts)):
+                    planning_ids = sorted({aid for c in conflicts for aid in c.agv_ids})
                 timeline, full_results, replan_attempts = self._run_complete_planning(
                     realtime_input, agv_infos, execution_start_by_agv, diagnostics, replan_iterations,
-                    planning_agv_ids=pending['agv_ids'] if pending is not None else None)
+                    planning_agv_ids=planning_ids)
                 self.timeline_engine = timeline
                 conflicts = []  # The complete solver verifies its final conflict set.
                 conflict_replan_results = [self._serialize_replan_result(
@@ -2786,6 +2793,11 @@ class RealtimeConflictMonitor:
                         'agv_ids': sorted(changed_agv_ids),
                         'phase': phase,
                         'key_data': self._replan_key_data(payload, changed_agv_ids),
+                    }
+                    self._replan_scope_candidate['released_waits'] = {
+                        trigger.time_info['released_point']: trigger.time_info['released_owner']
+                        for trigger in resource_triggers
+                        if trigger.description == 'WAIT_RESOURCE_RELEASED'
                     }
                     if region_change_before is not None:
                         self._replan_scope_candidate['region_change_before'] = region_change_before

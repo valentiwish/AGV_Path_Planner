@@ -238,12 +238,17 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
         # Waiting never depends on controller progress or runningTaskMap time.
         current_step = None
 
-    dispatched = []
-    if current_step is not None:
-        # The status identifies only the motion whose remaining duration is
-        # measurable.  Every later running item has nevertheless already been
-        # dispatched and remains part of the immutable prefix.
-        dispatched = list(running[int(current_index or 0):])
+    # Container membership establishes dispatched work. Status only removes a
+    # confirmed completed prefix or refines the current motion's remaining time.
+    start_index = int(current_index or 0)
+    if current is not None and current_index is not None and current.get('status') == 4:
+        start_index += 1
+    dispatched = list(running[start_index:])
+    # RDS self-loop timers alone are not robot-controller motion. Preserve the
+    # existing convention: their remaining duration comes from the nav queue.
+    if not any(s['startPoint'] != s['endPoint'] for s in dispatched):
+        dispatched = []
+    if dispatched:
         dispatched_ids = {
             step.get('taskId') for step in dispatched
             if step.get('taskId') not in (None, '')
@@ -465,7 +470,7 @@ def idle_resource_conflicts(tl, states, md, handled=()):
             conflicts.append(ConflictDetail(kind, [aid], location, 1, details, 'IDLE_RESOURCE'))
     return conflicts
 
-def region_replan_triggers(self,ri,tl,payload,previous_areas=None):
+def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits=None):
     from conflict_module import ConflictDetail, ConflictType
     from rds_http_interface_package.rms_conversion_layer import robot_id_for_name
     if tl is None:return []
@@ -566,6 +571,36 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None):
                     if any(w.end>origin for w in t.node_windows.get(node,[])):
                         triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,[aid],str(node),1,
                                                        {'node_index':node,'conflict_start':origin},'STATION_RELEASED'))
+    # A moving owner can release a resource while an old avoidance wait still
+    # makes the remaining timelines conflict-free. Reconsider that wait too.
+    releases=dict(released_waits or {})
+    releases.update({point:owner for point,owner in previous_locks.items()
+                     if point not in station_locks})
+    for aid,t in tl.timelines.items():
+        robot=c['robot_name_by_agv_id'][aid]
+        execution=c['execution_profiles'][aid]
+        boundary=int(tl.rms_replan_start_indices.get(aid,0))
+        planned=self.execution_paths_by_agv.get(aid,[])
+        extras=self.scheduled_extra_stay_by_agv_index.get(aid,{})
+        wait_nodes={self.source_map_data['node_keys'][node]
+                    for index,node in enumerate(planned) if extras.get(index,0)>_EPS}
+        waits=[index for index,seconds in execution['waits'].items()
+               if index>=boundary and seconds-execution['fixed_waits'].get(index,0)>_EPS
+               and md['node_keys'][t.path[index]] in wait_nodes]
+        if not waits or not releases:continue
+        # Only the first foreign lock after the first adjustable wait matters
+        # for this optional release-triggered reevaluation. Reuse prior locks
+        # and the existing carried release during scope confirmation.
+        for index in range(min(waits)+1,len(t.path)):
+            node=t.path[index]
+            point=md['node_names'][node]
+            owner=station_locks.get(point,previous_locks.get(point,releases.get(point)))
+            if owner is None or owner==robot:continue
+            if releases.get(point)==owner and point not in station_locks:
+                triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,[aid],str(node),1,
+                    {'node_index':node,'conflict_start':origin,
+                     'released_point':point,'released_owner':owner},'WAIT_RESOURCE_RELEASED'))
+            break
     for point,owner in station_locks.items():
         known_stop=(roles.get(owner,{}).get('role') in ('intermediate','final')
                     and roles[owner]['end']==point)
