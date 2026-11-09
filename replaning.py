@@ -346,6 +346,10 @@ class AGVReplanner:
         return False
 
     def _record_local_conflict(self, conflict: ConflictDetail) -> bool:
+        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
+                or (conflict.type == ConflictType.EDGE_OCCUPY
+                    and conflict.time_info.get('same_direction', True))):
+            return False
         pair = self._local_conflict_pair(conflict)
         if pair is None:
             return False
@@ -355,12 +359,11 @@ class AGVReplanner:
         signature = (pair, str(conflict.type.value), location)
         recent = list(self._local_conflict_history)
         exact_hits = sum(1 for item in recent if item == signature)
-        pair_hits = sum(1 for item in recent if item[0] == pair)
         self._local_conflict_history.append(signature)
-        if exact_hits >= 2 or pair_hits >= 3:
+        if exact_hits >= 2:
             self._local_oscillating_pairs.add(pair)
             return True
-        return self._local_oscillation_active(pair)
+        return False
 
     def _record_active_local_yield_order(
             self,
@@ -419,6 +422,10 @@ class AGVReplanner:
             t_conf: float,
             state_by_id: Dict[int, AGVStateAtTime]
     ) -> Optional[Tuple[int, int, AGVStateAtTime, AGVStateAtTime]]:
+        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
+                or (conflict.type == ConflictType.EDGE_OCCUPY
+                    and conflict.time_info.get('same_direction', True))):
+            return None
         pair = self._local_conflict_pair(conflict)
         if pair is None or not self._local_oscillation_active(pair):
             return None
@@ -1782,6 +1789,28 @@ class AGVReplanner:
             )
 
         high_path = high_agv.path if high_agv is not None else []
+        # A clear action node already yields the passage; try waiting before moving away.
+        if high_agv is not None and conflict is not None and self._can_actively_yield(s.agv_id):
+            high_ref = self._extract_conflict_path_index(conflict, high_agv.agv_id)
+            future_nodes = self._high_priority_future_nodes_by_time(
+                high_path, high_agv.agv_id, conflict, high_ref)
+            if int(action_node) not in future_nodes:
+                timeline = self.timeline_engine.timelines[s.agv_id]
+                action_idx = self._path_index_for_state_action(s.path, st_low, int(action_node))
+                boundary = self.timeline_engine.rms_replan_start_indices.get(s.agv_id, 0)
+                if action_idx is not None and action_idx >= boundary:
+                    start, end = self._wait_window_from_conflict(conflict, high_agv.agv_id, st_low)
+                    start = max(float(start), float(timeline.leave_times[action_idx]))
+                    if end > start + 1e-6:
+                        node_free, _ = self._node_reservation_free_for_yield(
+                            action_node, start, end, s.agv_id)
+                        region_free, _ = self._control_region_free_for_yield(
+                            action_node, start, s.agv_id, start_time=start, end_time=end)
+                        if node_free and region_free:
+                            return self.generate_wait_plan(
+                                s, priority, action_node, start, end,
+                                reason="local avoidance: wait at clear action node",
+                                action_occurrence=self._occurrence_at_index(s.path, action_idx))
         yield_node, err = self.find_local_yield_neighbor(
             action_node,
             high_path,
@@ -2777,6 +2806,9 @@ class AGVReplanner:
 
     def handle_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState]) -> List[ReplanResult]:
         """Run normal rules first; only confirmed local oscillations use the escape rule."""
+        if conflict.type == ConflictType.NODE_TERMINAL_OCCUPANCY:
+            from terminal_occupancy import handle_terminal_wait
+            return handle_terminal_wait(self, conflict, states)
         if conflict.description == "IDLE_RESOURCE":
             aid = int(conflict.agv_ids[0])
             timeline = self.timeline_engine.timelines[aid]
@@ -2825,6 +2857,7 @@ class AGVReplanner:
         if any(r.reason in (
                 "head_on: wait at adjustable boundary before shared route",
                 "cross: wait at adjustable boundary before reverse overlap",
+                "local avoidance: wait at clear action node",
         ) for r in results):
             self._record_active_local_yield_order(conflict, results)
             return results
@@ -2835,7 +2868,6 @@ class AGVReplanner:
                 or conflict.type not in (
                     ConflictType.NODE_OPPOSITE,
                     ConflictType.NODE_CROSSING,
-                    ConflictType.NODE_SAME_DIRECTION,
                 )
         ):
             self._record_active_local_yield_order(conflict, results)
@@ -2912,6 +2944,8 @@ class AGVReplanner:
             return t if np.isfinite(t) else 0.0
 
         def _type_rank_same_time(c: ConflictDetail) -> int:
+            if c.type == ConflictType.NODE_TERMINAL_OCCUPANCY:
+                return 0
             if c.type == ConflictType.REGION:
                 return 0
             if c.type == ConflictType.NODE_OPPOSITE:

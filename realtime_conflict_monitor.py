@@ -2646,6 +2646,11 @@ class RealtimeConflictMonitor:
                     node_stay_time=self.node_stay_time, safety_interval=self.safety_interval,
                     rebuild_timeline=False,
                 ) if ids else []
+                from terminal_occupancy import retain_safe_terminal_waits
+                before_terminal_hold = len(conflicts)
+                conflicts = retain_safe_terminal_waits(conflicts, timeline)
+                if len(conflicts) < before_terminal_hold:
+                    diagnostics.append('terminal occupancy: retain ample off-route wait; reevaluate near expiry or after parking')
 
                 baseline_aligned = bool(ids) and all(
                     self.execution_paths_by_agv.get(agv_id) == self.baseline_paths_by_agv.get(agv_id)
