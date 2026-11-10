@@ -99,6 +99,7 @@ def main(
         timeline_engine=shared_timeline,
         region_index=region_index,
     )
+    replanner.task_specs = {}
 
     if planning_source == "realtime":
         replanner.set_elevator_state_by_agv_id(map_data["rms_context"].get("elevator_state_by_agv_id", {}))
@@ -141,6 +142,7 @@ def main(
                 continue
 
             robot = robot_info_map.get(agv_id, {})
+            replanner.task_specs[agv_id] = task
             speed = float(robot.get("speed", 1.0))
 
             try:

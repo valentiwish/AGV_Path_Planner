@@ -107,6 +107,11 @@ def apply_parked_locks(map_data, departing_robots=(), stationary_locks=None):
     stationary_locks = stationary_locks or {}
     parked = {name: owner for name, owner in stationary_locks.items()
               if owner not in departing}
+    from terminal_occupancy import reported_parked
+    context = map_data.get('rms_context', {})
+    parked = {point: owner for point, owner in parked.items()
+              if owner not in context.get('agv_id_by_robot_name', {})
+              or reported_parked(context, owner, point)}
     map_data.setdefault('rms_context', {})['parked_locks'] = parked
     return parked
 
@@ -612,7 +617,15 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
         for aid,t in tl.timelines.items():
             if aid==owner_id:continue
             w=next((w for w in t.node_windows.get(node,[]) if w.end>origin),None)
-            if w and w.start-origin<=REGION_REPLAN_LEAD:
+            was_moving = bool(previous_data and (
+                previous_data['runningTaskMap'].get(owner)
+                or previous_data['navTaskQueueMap'].get(owner)))
+            from terminal_occupancy import reported_parked
+            parked_now = parked and was_moving and reported_parked(c, owner, point)
+            constraints_changed = bool(previous_data and
+                previous_data['forbiddenArea'] != payload['data']['forbiddenArea'])
+            if w and (w.start-origin<=REGION_REPLAN_LEAD or parked_now
+                      or (parked and constraints_changed)):
                 ids=[aid] if parked or owner_id not in tl.timelines else [owner_id,aid]
                 triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,ids,str(node),1,
                                                {'node_index':node,'conflict_start':max(origin,w.start)},

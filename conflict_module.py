@@ -28,6 +28,7 @@ class ConflictType(Enum):
     FORBIDDEN_ZONE = "禁区冲突"
     REGION = "管控区域冲突"
     NODE_OPPOSITE = "节点对向冲突"
+    NODE_TERMINAL_OCCUPANCY = "终点占用冲突"
     NODE_CROSSING = "节点交叉冲突"
     NODE_SAME_DIRECTION = "节点同向冲突"
     EDGE_OCCUPY = "边占用冲突"
@@ -701,6 +702,7 @@ class ConflictDetector:
     def _conflict_sort_key(conflict: ConflictDetail) -> Tuple[int, float, int]:
         type_rank = {
             ConflictType.REGION: 0,
+            ConflictType.NODE_TERMINAL_OCCUPANCY: 0,
             ConflictType.NODE_OPPOSITE: 3,
             ConflictType.NODE_CROSSING: 2,
             ConflictType.NODE_SAME_DIRECTION: 1,
@@ -1250,6 +1252,11 @@ class ConflictDetector:
                 f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}路径交叉"
                 f"（缺少可靠path_index/occurrence，未使用path.index兜底）"
             )
+
+        from terminal_occupancy import terminal_owner
+        owner = terminal_owner(self.timeline_engine, w1, w2, conflict_node, (agv1_path, agv2_path))
+        if owner is not None:
+            return ConflictType.NODE_TERMINAL_OCCUPANCY, 8, f"AGV{owner}终点占用节点{conflict_node}"
 
         def _incident_edges(path, idx):
             """Return directed edges incident to this exact path occurrence."""
