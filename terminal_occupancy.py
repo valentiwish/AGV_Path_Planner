@@ -150,3 +150,92 @@ def handle_terminal_wait(replanner, conflict, states):
     result.source_conflict_agv_ids = list(conflict.agv_ids)
     result.conflict_start = conflict.time_info['conflict_start']
     return [result]
+
+
+def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time):
+    """Allow through traffic before an unavoidable destination becomes occupied."""
+    from astar_module import AStarPlanner, NoPathError
+    from heapq import heappop, heappush
+    from itertools import permutations
+
+    engine = replanner.timeline_engine
+    moving = [aid for aid in states if len(engine.timelines[aid].path) > 1]
+    context = engine.map_data.get('rms_context', {})
+    names = engine.map_data['node_names']
+    for owner, passer in permutations(moving, 2):
+        owned = engine.timelines[owner]
+        through = engine.timelines[passer]
+        boundary = boundaries.get(owner, 0)
+        start = owned.path[boundary]
+        goal = owned.path[-1]
+        route = through.path[boundaries.get(passer, 0):]
+        owner_name = context.get('robot_name_by_agv_id', {}).get(owner)
+        locks = context.get('locked_stations', {})
+        if (goal not in route[:-1] or route[-1] in owned.path[boundary:]
+                or start == goal or not replanner._can_actively_yield(owner)
+                or states[owner].task_priority != states[passer].task_priority
+                or context.get('business_roles', {}).get(owner_name, {}).get('role') == 'intermediate'
+                or (owner_name and locks.get(names[goal]) == owner_name)):
+            continue
+        # The destination blocks this common approach. Opposing approaches
+        # already have their own terminal detour and conflict strategies.
+        if not any(a == owned.path[-2] and b == goal for a,b in zip(route,route[1:])):
+            continue
+        clear = max(through.unlock_times[i] for i,n in enumerate(through.path) if n == goal)
+        if owned.arrival_times[-1] >= clear + replanner.safety_interval:
+            continue
+        # A feasible bypass leaves the decision to the normal conflict strategies.
+        md = dict(engine.map_data, node_enabled=engine.map_data['node_enabled'].copy())
+        md['node_enabled'].flat[goal] = 0
+        try:
+            AStarPlanner(md).find_path_for_task(dict(replanner.task_specs[passer], start=route[0]))
+            continue
+        except NoPathError:
+            pass
+        shared = set(through.path)
+        # Search reversible edges up to the first available off-route station.
+        # Exclude other vehicles' locks and the through vehicle's committed path.
+        protected = set(through.path[:boundaries.get(passer, 0) + 1])
+        protected.add(goal)
+        queue = [(0., start)]
+        parent = {start: None}
+        costs = {start: 0.}
+        while queue:
+            cost, node = heappop(queue)
+            if cost != costs[node]:
+                continue
+            if node not in shared and not replanner.node_to_control_region.get(node, 0):
+                break
+            for nxt, length in replanner.planner.get_neighbors(node):
+                if (nxt in protected or locks.get(names[nxt]) not in (None, owner_name)
+                        or not replanner.planner.is_edge_enabled(nxt, node)
+                        or replanner.node_to_control_region.get(nxt, 0)):
+                    continue
+                total = cost + length
+                if total < costs.get(nxt, float('inf')):
+                    costs[nxt] = total
+                    parent[nxt] = node
+                    heappush(queue, (total, nxt))
+        else:
+            continue
+        turnout = []
+        while node != start:
+            turnout.append(node)
+            node = parent[node]
+        outward = list(reversed(turnout))
+        hold_index = boundary + len(outward)
+        if outward:
+            detour = owned.path[:boundary+1] + outward + turnout[1:] + owned.path[boundary:]
+            info = next(item for item in infos if item['id'] == owner)
+            info['path'] = detour
+            states[owner].path = detour
+            engine.build_initial(infos, node_stay_time=node_stay_time, preserve_ledgers=True)
+            owned = engine.timelines[owner]
+        hold = owned.path[hold_index]
+        departure = owned.leave_times[hold_index]
+        wait = replanner.generate_wait_plan(states[owner], 'low', hold, departure,
+            max(departure, clear + replanner.safety_interval),
+            'terminal occupancy: yield at available station before parking',
+            action_occurrence=replanner._occurrence_at_index(owned.path, hold_index))
+        engine.apply_replan_results([wait], default_node_stay_time=node_stay_time)
+        states[owner].path = list(engine.timelines[owner].path)

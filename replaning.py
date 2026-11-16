@@ -142,7 +142,8 @@ class AGVReplanner:
         self._occurrence_cache[cache_key] = tuple(out)
         return out
 
-    def _determine_node_priority_by_window_start(self, conflict: ConflictDetail) -> Optional[Tuple[int, int]]:
+    def _determine_node_priority_by_window_start(self, conflict: ConflictDetail,
+                                                fixed_order: Optional[Tuple[int, int]] = None) -> Optional[Tuple[int, int]]:
         """
         节点类冲突按时间线占用窗口判优先级：
         window.start 更早的一方视为先占用/先锁定，高优先级保持。
@@ -177,7 +178,7 @@ class AGVReplanner:
 
         # Equal reservation starts can mean that one AGV is physically at the
         # node while the other only reserves it through occupy_ahead. Preserve
-        # the real occupant; use AGV id only when real arrival is also tied.
+        # the real occupant; use the fixed order when real arrival is also tied.
         try:
             arr1 = float(ti.get("agv1_arrival_time"))
             arr2 = float(ti.get("agv2_arrival_time"))
@@ -188,7 +189,7 @@ class AGVReplanner:
                     return a2, a1
         except Exception:
             pass
-        return (a1, a2) if a1 < a2 else (a2, a1)
+        return fixed_order if fixed_order is not None else ((a1, a2) if a1 < a2 else (a2, a1))
 
     def _node_occurrence_in_path(self, path: List[int], node: int, prefer_index: Optional[int] = None) -> Optional[int]:
         """
@@ -522,15 +523,25 @@ class AGVReplanner:
         # A same-direction conflict already has a physical front/rear order.
         # Keep the existing reservation-order rule so a higher-priority rear
         # AGV never makes the leading AGV wait in the shared lane.
+        priority1 = int(getattr(s1, "task_priority", 1) or 1)
+        priority2 = int(getattr(s2, "task_priority", 1) or 1)
+        priority1 = priority1 if priority1 in (1, 2, 3) else 1
+        priority2 = priority2 if priority2 in (1, 2, 3) else 1
         if conflict.type != ConflictType.NODE_SAME_DIRECTION:
-            priority1 = int(getattr(s1, "task_priority", 1) or 1)
-            priority2 = int(getattr(s2, "task_priority", 1) or 1)
-            priority1 = priority1 if priority1 in (1, 2, 3) else 1
-            priority2 = priority2 if priority2 in (1, 2, 3) else 1
             if priority1 != priority2:
                 if priority1 > priority2:
                     return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
                 return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+
+        # Establish the fixed order before applying the existing conflict rules.
+        fixed_order = (a1_id, a2_id) if a1_id < a2_id else (a2_id, a1_id)
+        if priority1 == priority2 and s1.path[-1] != s2.path[-1]:
+            boundaries = self.timeline_engine.rms_replan_start_indices
+            passes1 = s2.path[-1] in s1.path[boundaries.get(a1_id, 0):]
+            passes2 = s1.path[-1] in s2.path[boundaries.get(a2_id, 0):]
+            if passes1 != passes2:
+                fixed_order = (a1_id, a2_id) if passes1 else (a2_id, a1_id)
+        fixed_states = (s1_at, s2_at) if fixed_order[0] == a1_id else (s2_at, s1_at)
 
         same_direction = (
             conflict.type == ConflictType.NODE_SAME_DIRECTION
@@ -538,11 +549,9 @@ class AGVReplanner:
                 and bool(conflict.time_info.get("same_direction", True)))
         )
         if not same_direction:
-            if a1_id < a2_id:
-                return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
-            return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+            return self._apply_active_yield_constraint(*fixed_order, *fixed_states)
 
-        node_window_priority = self._determine_node_priority_by_window_start(conflict)
+        node_window_priority = self._determine_node_priority_by_window_start(conflict, fixed_order)
         if node_window_priority is not None:
             high_id, low_id = node_window_priority
             high_at = s1_at if int(high_id) == int(a1_id) else s2_at
@@ -563,9 +572,7 @@ class AGVReplanner:
             return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
         if start2 < start1 - eps:
             return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
-        if a1_id < a2_id:
-            return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
-        return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+        return self._apply_active_yield_constraint(*fixed_order, *fixed_states)
 
     def _rollback_priority_override(
             self,
@@ -2706,6 +2713,27 @@ class AGVReplanner:
                     and self.get_action_node(low_at) == int(conflict_node)
                     and high_action_node is not None
                     and high_action_node != int(conflict_node)):
+                # Before reversing passage order, keep the yielding AGV at
+                # its adjustable boundary when it can safely wait off-route.
+                timeline = self.timeline_engine.timelines[low_id]
+                boundary = self.timeline_engine.rms_replan_start_indices.get(low_id, 0)
+                action_index = low_at.path_index + int(low_at.current_position_type == "edge")
+                wait_node = timeline.path[boundary]
+                if (boundary < action_index and self._can_actively_yield(low_id)
+                        and wait_node not in self.timeline_engine.timelines[high_id].path):
+                    start = float(timeline.leave_times[boundary])
+                    _, end = self.timeline_engine.wait_window_by_conflict_info(
+                        conflict.time_info, high_id, 0.0, self.safety_interval)
+                    if start <= t_conf + 1e-6 and end > start + 1e-6:
+                        wait = self.generate_wait_plan(
+                            states[low_id], "low", wait_node, start, end,
+                            "cross: wait at adjustable boundary before priority reversal",
+                            action_occurrence=self._occurrence_at_index(timeline.path, boundary))
+                        keep = self._mk_result(
+                            agv_id=high_id, priority="high", strategy="keep", status="success",
+                            new_path=states[high_id].path[:], action_node=high_action_node,
+                            reason="高优先级保持原路径")
+                        return _tag_source([keep, wait])
                 high_id, low_id = low_id, high_id
                 high_at, low_at = low_at, high_action_at
 
@@ -2858,6 +2886,7 @@ class AGVReplanner:
                 "head_on: wait at adjustable boundary before shared route",
                 "cross: wait at adjustable boundary before reverse overlap",
                 "local avoidance: wait at clear action node",
+                "cross: wait at adjustable boundary before priority reversal",
         ) for r in results):
             self._record_active_local_yield_order(conflict, results)
             return results

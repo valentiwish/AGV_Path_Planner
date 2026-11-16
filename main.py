@@ -217,6 +217,8 @@ def main(
             all_agv_infos.extend(batch_agv_infos)
 
             shared_timeline.build_initial(all_agv_infos, node_stay_time=node_stay_time, preserve_ledgers=True)
+            from terminal_occupancy import plan_terminal_passage
+            plan_terminal_passage(replanner, agv_states, all_agv_infos, shared_timeline.rms_replan_start_indices, node_stay_time)
             for info in batch_agv_infos:
                 if info.get('rms_execution_profile') is not None:
                     agv_id = info['id']
