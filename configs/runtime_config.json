@@ -1,9 +1,0 @@
-{
-  "rdsHost": "192.168.6.228",
-  "rdsPort": 8091,
-  "pusherGoHost": "192.168.6.228",
-  "pusherGoPort": 7003,
-  "listenHost": "0.0.0.0",
-  "listenPort": 8011,
-  "allowedAreaTypes": [2, 3, 4, 5, 6, 7]
-}
