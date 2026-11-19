@@ -1,13 +1,14 @@
 ﻿合并版 Path Planner 启动说明
 
 一、环境
-Windows PowerShell，Python 3.12（本机核对使用 3.12.10）。
-首次安装依赖需要连接 Python 包下载源。压缩包不包含 Python、虚拟环境或第三方依赖。
+源码启动支持 Windows 和 64 位 Python 3.12 或 3.13。
+首次安装依赖需要连接 Python 包下载源。源码压缩包不包含 Python、虚拟环境或第三方依赖。
 
 二、安装依赖
-解压后进入 AGV_Path_Planner 目录，在 PowerShell 中执行：
-python -m pip install -r .\wireless\requirements.txt
-两分支的依赖相同，只安装一次即可。
+一键启动会自动创建项目内的 .venv，并按 wireless 和 optical 的 requirements.txt 安装依赖。
+如果没有可用的 Python 但已安装 uv，会用 uv 将 Python 下载到项目的 .runtime 目录。
+后续启动复用 .venv，依赖清单变更时重新安装。
+如果已有 .venv 不完整或版本不受支持，先将它移到别处，再重新启动。
 
 三、配置地址
 修改以下两个文件中的部署地址，保持同一调度系统和推送服务的地址一致：
@@ -22,18 +23,15 @@ allowedAreaTypes：保留原有区域类型配置，按项目已有约定使用�
 包内保留当前配置：调度服务 192.168.6.228:8091，
 实时推送 192.168.6.228:7003，算法监听 0.0.0.0:8011。
 部署前将地址改为实际环境值。
-下面的启动命令使用 wireless/configs/runtime_config.json 设置监听和连接环境变量；
-两分支仍分别读取自身配置，不新增共用配置逻辑。
+启动脚本使用 wireless/configs/runtime_config.json 设置监听和连接环境变量。
+两分支分别读取自身的区域类型配置。
 
 四、启动合并服务
-在解压后的 AGV_Path_Planner 目录执行：
-powershell -NoProfile -ExecutionPolicy Bypass -File .\wireless\start_path_planner.ps1
+双击项目根目录的 start_path_planner.bat，或在项目根目录使用 PowerShell 执行下面的命令。
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start_path_planner.ps1
 
-这是合并版统一服务入口，实际启动 planner_entry:app；
-脚本位于 wireless 目录不代表预先选择无线模式。
-只启动一个服务，不要同时运行 optical 目录中的启动脚本。
-不要添加 --workers 或 --reload，按上述原有单进程命令运行。
-停止服务：在启动窗口按 Ctrl+C。
+一键入口使用项目 .venv 启动 planner_entry:app。无线和光通信共用这一个服务进程。
+在启动窗口按 Ctrl+C 停止服务。
 
 五、接口与模式选择
 健康检查：http://127.0.0.1:8011/health（端口按实际配置调整）。
@@ -54,3 +52,12 @@ ACK：POST /pathPlanning/ack，沿用对应版本原流程。
 包内仅包含运行代码、配置、依赖清单、原有启动脚本及本说明。
 不包含模拟调度系统、验证脚本、检查报告、历史日志和缓存。
 运行过程中按原版逻辑自动生成日志。
+
+七、构建 Windows 独立包
+双击仓库根目录的 build_windows.bat。构建机需要 64 位 Python 3.12 或 3.13，
+首次安装打包依赖需要连接 Python 包下载源。
+默认产物为 D:\Deploy\AGV_Path_Planner 和 D:\Deploy\AGV_Path_Planner_Windows.zip，
+现有产物在新包通过本机健康检查后归档到 D:\Deploy\archive。
+也可在 PowerShell 中用 .\packaging\build_windows.ps1 -DeployRoot <输出目录> 指定产物位置。
+部署时复制完整产物目录，按包内 DEPLOY_README.txt 修改两份配置，再启动 AGV_Path_Planner.exe。
+目标电脑无需单独安装 Python 或依赖。
