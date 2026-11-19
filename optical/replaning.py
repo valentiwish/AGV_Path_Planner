@@ -1,0 +1,3040 @@
+
+from dataclasses import dataclass, field
+from optical.rds_http_interface_package.planner_settings import NODE_STAY_TIME
+from collections import deque
+from typing import Dict, List, Tuple, Optional
+import numpy as np
+from optical.conflict_module import ConflictDetail, ConflictType
+from optical.timeline_engine import TimelineEngine, AGVStateAtTime
+from optical.astar_module import AStarPlanner
+
+
+# -------------------------
+# 数据结构
+# -------------------------
+@dataclass
+class AGVState:
+    agv_id: int
+    path: List[int]
+    speed: float
+    original_path: List[int] = field(default_factory=list)
+    task_priority: int = 1
+
+    def __post_init__(self):
+        try:
+            value = int(self.task_priority)
+        except (TypeError, ValueError):
+            value = 1
+        self.task_priority = value if value in (1, 2, 3) else 1
+
+@dataclass
+class ReplanResult:
+    agv_id: int
+    priority: str                 # "high" / "low"
+    strategy: str                 # keep/wait/reroute（最终动作）
+    status: str = "success"       # success/failed（执行结果）
+    feasible: bool = True         # 与status一致：success->True, failed->False
+    requested_strategy: str = ""  # 初始意图（可选）
+    wait_time: Optional[float] = None
+    new_path: List[int] = field(default_factory=list)
+
+    action_node: Optional[int] = None
+    wait_node: Optional[int] = None
+    yield_node: Optional[int] = None
+    wait_start_time: Optional[float] = None
+    wait_end_time: Optional[float] = None
+    yield_maneuver_time: float = 0.0
+    yield_wait_time: float = 0.0
+    yield_total_extra_time: float = 0.0
+    resume_node: Optional[int] = None
+    resume_occurrence: Optional[int] = None
+    resume_action_time: Optional[float] = None
+    reason: str = ""
+    source_conflict_id: str = ""
+    source_conflict_agv_ids: List[int] = field(default_factory=list)
+    action_occurrence: Optional[int] = None
+    yield_occurrence: Optional[int] = None
+    conflict_start: Optional[float] = None
+
+# -------------------------
+# 重规划器
+# -------------------------
+class AGVReplanner:
+    def __init__(self, map_data: Dict, safety_interval: float = 2.0, node_stay_time: float = NODE_STAY_TIME,
+                 timeline_engine: Optional[TimelineEngine] = None, region_index: Optional[Dict] = None):
+        self.map_data = map_data
+        self.rows = map_data["rows"]
+        self.cols = map_data["cols"]
+        self.total = self.rows * self.cols
+        self.safety_interval = safety_interval
+        self.node_stay_time = node_stay_time
+        self.timeline_engine = timeline_engine or TimelineEngine(map_data, occupy_ahead=2)
+        self.planner = AStarPlanner(map_data)
+
+        # 只读映射注入（由外部统一构建）
+        region_index = region_index or {}
+        self.node_to_control_region = region_index.get("node_to_control_region", {})
+        self.control_region_to_nodes = region_index.get("control_region_to_nodes", {})
+        self.node_to_forbidden_zone = region_index.get("node_to_forbidden_zone", {})
+        self.forbidden_zone_to_nodes = region_index.get("forbidden_zone_to_nodes", {})
+        self.forbidden_nodes = set(region_index.get("forbidden_nodes", []))
+        self.elevator_state_by_agv_id: Dict[int, int] = {}
+        self._occurrence_cache: Dict[Tuple[int, ...], Tuple[Tuple[int, int], ...]] = {}
+        self._local_conflict_history = deque(maxlen=18)
+        self._local_oscillating_pairs = set()
+        self._active_local_yield_order: Dict[Tuple[int, int], Dict] = {}
+
+    def set_elevator_state_by_agv_id(self, values: Optional[Dict[int, int]]):
+        """Inject RMS RobotForElevatorFSM state. Only state 0 can actively yield."""
+        self.elevator_state_by_agv_id = {
+            int(k): int(v)
+            for k, v in (values or {}).items()
+        }
+
+    def _can_actively_yield(self, agv_id: int) -> bool:
+        # PDF rule: only robotForElevatorFSMMap[robotId] == 0 can actively yield.
+        # Missing elevator state defaults to the actively yielding state 0.
+        timeline = self.timeline_engine.timelines.get(int(agv_id))
+        if timeline is not None and len(timeline.path) == 1:
+            return False
+        return int(self.elevator_state_by_agv_id.get(int(agv_id), 0)) == 0
+
+    def _apply_active_yield_constraint(
+            self,
+            high_id: int,
+            low_id: int,
+            st_high: AGVStateAtTime,
+            st_low: AGVStateAtTime
+    ) -> Tuple[int, int, AGVStateAtTime, AGVStateAtTime]:
+        high_can_yield = self._can_actively_yield(high_id)
+        low_can_yield = self._can_actively_yield(low_id)
+        if (not low_can_yield) and high_can_yield:
+            return low_id, high_id, st_low, st_high
+        return high_id, low_id, st_high, st_low
+
+    def _elevator_priority_override(
+            self,
+            a1_id: int,
+            a2_id: int,
+            s1_at: AGVStateAtTime,
+            s2_at: AGVStateAtTime
+    ) -> Optional[Tuple[int, int, AGVStateAtTime, AGVStateAtTime]]:
+        """Elevator FSM is a prior constraint: only state 0 can actively yield."""
+        a1_can = self._can_actively_yield(a1_id)
+        a2_can = self._can_actively_yield(a2_id)
+        if a1_can and not a2_can:
+            return int(a2_id), int(a1_id), s2_at, s1_at
+        if a2_can and not a1_can:
+            return int(a1_id), int(a2_id), s1_at, s2_at
+        return None
+
+    # ===== 基础 =====
+    def _build_occ_list(self, path: List[int]) -> List[Tuple[int, int]]:
+        cache_key = tuple(int(node) for node in (path or []))
+        cached = self._occurrence_cache.get(cache_key)
+        if cached is not None:
+            return list(cached)
+        cnt = {}
+        out = []
+        for n in cache_key:
+            cnt[n] = cnt.get(n, 0) + 1
+            out.append((n, cnt[n]))
+        self._occurrence_cache[cache_key] = tuple(out)
+        return out
+
+    def _determine_node_priority_by_window_start(self, conflict: ConflictDetail,
+                                                fixed_order: Optional[Tuple[int, int]] = None) -> Optional[Tuple[int, int]]:
+        """
+        节点类冲突按时间线占用窗口判优先级：
+        window.start 更早的一方视为先占用/先锁定，高优先级保持。
+        """
+        if conflict.type not in (
+            ConflictType.NODE_OPPOSITE,
+            ConflictType.NODE_CROSSING,
+            ConflictType.NODE_SAME_DIRECTION,
+        ):
+            return None
+        if not isinstance(getattr(conflict, "time_info", None), dict):
+            return None
+
+        ti = conflict.time_info
+        try:
+            a1 = int(ti.get("agv1_id", conflict.agv_ids[0]))
+            a2 = int(ti.get("agv2_id", conflict.agv_ids[1] if len(conflict.agv_ids) > 1 else conflict.agv_ids[0]))
+            w1 = ti.get("agv1_window", None)
+            w2 = ti.get("agv2_window", None)
+            s1 = float(w1[0])
+            s2 = float(w2[0])
+            if not (np.isfinite(s1) and np.isfinite(s2)):
+                return None
+        except Exception:
+            return None
+
+        eps = 1e-6
+        if s1 < s2 - eps:
+            return a1, a2
+        if s2 < s1 - eps:
+            return a2, a1
+
+        # Equal reservation starts can mean that one AGV is physically at the
+        # node while the other only reserves it through occupy_ahead. Preserve
+        # the real occupant; use the fixed order when real arrival is also tied.
+        try:
+            arr1 = float(ti.get("agv1_arrival_time"))
+            arr2 = float(ti.get("agv2_arrival_time"))
+            if np.isfinite(arr1) and np.isfinite(arr2):
+                if arr1 < arr2 - eps:
+                    return a1, a2
+                if arr2 < arr1 - eps:
+                    return a2, a1
+        except Exception:
+            pass
+        return fixed_order if fixed_order is not None else ((a1, a2) if a1 < a2 else (a2, a1))
+
+    def _node_occurrence_in_path(self, path: List[int], node: int, prefer_index: Optional[int] = None) -> Optional[int]:
+        """
+        返回 node 在 path 中的 occurrence 序号(从1开始)
+        prefer_index 给出时，优先取该索引处节点（更稳）
+        """
+        if not path:
+            return None
+        node = int(node)
+        occ_list = self._build_occ_list(path)
+
+        if prefer_index is not None:
+            i = int(prefer_index)
+            if 0 <= i < len(path) and int(path[i]) == node:
+                return occ_list[i][1]
+
+        for i, (n, occ) in enumerate(occ_list):
+            if n == node:
+                return occ
+        return None
+
+    def _occurrence_for_action_at_time(self, s: AGVState, action_node: int, t: float) -> Optional[int]:
+        """
+        根据等待/动作真实发生时间定位 action_node 的 occurrence。
+
+        不能只用节点ID取第一次出现。对于 110->109->109->110 这类路径，
+        等待可能绑定在第二个 109；这里优先用 timeline 在 t 时刻的 path_index 定位，
+        只有节点唯一出现时才兜底。
+        """
+        if not s.path:
+            return None
+        action_node = int(action_node)
+        prefer_index = None
+        try:
+            st = self.timeline_engine.locate_agv_at_time(int(s.agv_id), float(t))
+            if st is not None:
+                if st.current_position_type == "node":
+                    prefer_index = int(st.path_index)
+                elif st.current_position_type == "edge":
+                    prefer_index = int(st.path_index) + 1
+        except Exception:
+            prefer_index = None
+
+        occ = self._node_occurrence_in_path(s.path, action_node, prefer_index=prefer_index)
+        if occ is not None:
+            return occ
+
+        # 只有该节点唯一出现时才允许兜底；重复节点缺失定位则返回None，交给后续严格逻辑拒绝误注入。
+        try:
+            if sum(1 for n in s.path if int(n) == action_node) == 1:
+                return self._node_occurrence_in_path(s.path, action_node)
+        except Exception:
+            pass
+        return None
+
+    def _edge_cost(self, u: int, v: int) -> float:
+        return float(self.map_data["distance"][u, v])
+
+    def _edge_enabled(self, u: int, v: int) -> bool:
+        return bool(self.map_data["edge_enabled"][u, v])
+
+    def _mk_result(self, **kw) -> ReplanResult:
+        for field in ('wait_time', 'wait_start_time', 'wait_end_time',
+                      'yield_wait_time', 'yield_total_extra_time', 'resume_action_time'):
+            value = kw.get(field)
+            if value is not None and not np.isfinite(value):
+                raise ValueError('终点持续占用，不能生成等待其释放的无限等待策略')
+        return ReplanResult(**kw)
+
+    def _wait_window_from_conflict(self, conflict: ConflictDetail, high_id: int, low_at: AGVStateAtTime):
+        low_ready = self.timeline_engine.low_ready_time_from_state(low_at)
+        return self.timeline_engine.wait_window_by_conflict_info(
+            conflict_time_info=conflict.time_info,
+            high_agv_id=high_id,
+            low_ready_time=low_ready,
+            safety_interval=self.safety_interval
+        )
+    def _region_flow_role_at_state(self, st: AGVStateAtTime, region_id: int) -> str:
+        """Classify the current path state relative to one control region."""
+        region_id = int(region_id)
+        path = list(st.path or [])
+        if not path or region_id <= 0:
+            return "OUTSIDE"
+
+        def _rid(node: int) -> int:
+            return int(self.node_to_control_region.get(int(node), 0))
+
+        idx = max(0, min(int(st.path_index), len(path) - 1))
+        if st.current_position_type == "edge" and st.current_edge is not None:
+            u, v = map(int, st.current_edge)
+            ru, rv = _rid(u), _rid(v)
+            if ru == region_id and rv != region_id:
+                return "EXITING"
+            if ru != region_id and rv == region_id:
+                return "ENTERING"
+            if ru == region_id and rv == region_id:
+                return "INSIDE"
+        elif _rid(path[idx]) == region_id:
+            next_region = _rid(path[idx + 1]) if idx + 1 < len(path) else 0
+            return "EXITING" if next_region != region_id else "INSIDE"
+
+        if any(_rid(node) == region_id for node in path[idx + 1:]):
+            return "ENTERING"
+        if any(_rid(node) == region_id for node in path[:idx + 1]):
+            return "EXITING"
+        return "OUTSIDE"
+   #禁区段提取
+    def _find_forbidden_segment(self, path: List[int], hit_idx: int, zone_id: int) -> Tuple[int, int]:
+        """
+        以命中点为中心，向两侧扩展连续同禁区ID区段，返回[s,e]
+        """
+        s = e = int(hit_idx)
+        zid = int(zone_id)
+
+        while s - 1 >= 0 and int(self.node_to_forbidden_zone.get(path[s - 1], 0)) == zid:
+            s -= 1
+        while e + 1 < len(path) and int(self.node_to_forbidden_zone.get(path[e + 1], 0)) == zid:
+            e += 1
+
+        return s, e
+   #临时禁用禁区节点
+    def _reroute_between_anchors_avoid_forbidden(self, start_node: int, end_node: int, avoid_nodes: set) -> List[int]:
+        """
+        在锚点间重规划；临时禁用avoid_nodes（起终点除外）
+        """
+        bak = self.planner.node_enabled.copy()
+        try:
+            for n in avoid_nodes:
+                n = int(n)
+                if n in (start_node, end_node):
+                    continue
+                r, c = divmod(n, self.cols)
+                self.planner.node_enabled[r, c] = False
+
+            self.planner.invalidate_enabled_neighbor_cache()
+            seg_path, _, _ = self.planner.find_path(int(start_node), int(end_node))
+            return seg_path
+        finally:
+            self.planner.node_enabled[:, :] = bak
+            self.planner.invalidate_enabled_neighbor_cache()
+
+    @staticmethod
+    def _local_conflict_pair(conflict: ConflictDetail) -> Optional[Tuple[int, int]]:
+        if len(getattr(conflict, "agv_ids", []) or []) < 2:
+            return None
+        return tuple(sorted((int(conflict.agv_ids[0]), int(conflict.agv_ids[1]))))
+
+    def _local_oscillation_active(self, pair: Tuple[int, int]) -> bool:
+        if pair not in self._local_oscillating_pairs:
+            return False
+        if any(item[0] == pair for item in self._local_conflict_history):
+            return True
+        self._local_oscillating_pairs.discard(pair)
+        self._active_local_yield_order.pop(pair, None)
+        return False
+
+    def _record_local_conflict(self, conflict: ConflictDetail) -> bool:
+        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
+                or (conflict.type == ConflictType.EDGE_OCCUPY
+                    and conflict.time_info.get('same_direction', True))):
+            return False
+        pair = self._local_conflict_pair(conflict)
+        if pair is None:
+            return False
+        ti = conflict.time_info if isinstance(conflict.time_info, dict) else {}
+        node = ti.get("node_index", None)
+        location = int(node) if node is not None else str(getattr(conflict, "location", ""))
+        signature = (pair, str(conflict.type.value), location)
+        recent = list(self._local_conflict_history)
+        exact_hits = sum(1 for item in recent if item == signature)
+        self._local_conflict_history.append(signature)
+        if exact_hits >= 2:
+            self._local_oscillating_pairs.add(pair)
+            return True
+        return False
+
+    def _record_active_local_yield_order(
+            self,
+            conflict: ConflictDetail,
+            results: List[ReplanResult]
+    ):
+        pair = self._local_conflict_pair(conflict)
+        if pair is None:
+            return
+        high = next((r for r in results if str(getattr(r, "priority", "")) == "high"), None)
+        low = next((r for r in results if str(getattr(r, "priority", "")) == "low"), None)
+        if low is None:
+            return
+        high_id = high.agv_id if high is not None else next(
+            (int(a) for a in conflict.agv_ids if int(a) != int(low.agv_id)), None)
+        if high_id is None:
+            return
+        if str(getattr(low, "strategy", "")) != "reroute" or getattr(low, "yield_node", None) is None:
+            return
+
+        ti = conflict.time_info if isinstance(conflict.time_info, dict) else {}
+        try:
+            start = float(ti.get("conflict_start", 0.0))
+        except Exception:
+            start = 0.0
+        ends = [start]
+        for field_name in ("resume_action_time", "wait_end_time"):
+            value = getattr(low, field_name, None)
+            try:
+                if value is not None and np.isfinite(float(value)):
+                    ends.append(float(value))
+            except Exception:
+                pass
+        if max(ends) <= start:
+            try:
+                ends.append(start + max(0.0, float(low.yield_total_extra_time or 0.0)))
+            except Exception:
+                pass
+
+        self._active_local_yield_order[pair] = {
+            "high_id": int(high_id),
+            "low_id": int(low.agv_id),
+            "start_time": start,
+            "end_time": max(ends),
+            "low_path": tuple(int(node) for node in (low.new_path or [])),
+            "action_node": low.action_node,
+            "action_occurrence": low.action_occurrence,
+            "yield_node": low.yield_node,
+            "yield_occurrence": low.yield_occurrence,
+        }
+
+    def _local_oscillation_priority_override(
+            self,
+            conflict: ConflictDetail,
+            states: Dict[int, AGVState],
+            t_conf: float,
+            state_by_id: Dict[int, AGVStateAtTime]
+    ) -> Optional[Tuple[int, int, AGVStateAtTime, AGVStateAtTime]]:
+        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
+                or (conflict.type == ConflictType.EDGE_OCCUPY
+                    and conflict.time_info.get('same_direction', True))):
+            return None
+        pair = self._local_conflict_pair(conflict)
+        if pair is None or not self._local_oscillation_active(pair):
+            return None
+        order = self._active_local_yield_order.get(pair)
+        if not order:
+            return None
+        if not (float(order["start_time"]) <= float(t_conf) <= float(order["end_time"])):
+            if float(t_conf) > float(order["end_time"]):
+                self._active_local_yield_order.pop(pair, None)
+            return None
+
+        high_id, low_id = int(order["high_id"]), int(order["low_id"])
+        if high_id not in state_by_id or low_id not in state_by_id:
+            self._active_local_yield_order.pop(pair, None)
+            return None
+        current_low_path = tuple(int(node) for node in (states[low_id].path or []))
+        if current_low_path != tuple(order["low_path"]):
+            self._active_local_yield_order.pop(pair, None)
+            return None
+        return high_id, low_id, state_by_id[high_id], state_by_id[low_id]
+
+    def _topology_valid_replan_path(self, result: ReplanResult, speed: float) -> bool:
+        path = [int(node) for node in (getattr(result, "new_path", None) or [])]
+        if not path:
+            return False
+        # RMS wait self-steps are wire-only.  Normalize any stationary
+        # fragments to one physical node before validating an internal path.
+        path = self.timeline_engine._normalize_stationary_wait_fragments(
+            path
+        )
+        result.new_path = list(path)
+        stationary_ok, _stationary_error = self.timeline_engine._validate_stationary_wait_encoding(
+            path
+        )
+        if not stationary_ok:
+            return False
+        for u, v in zip(path, path[1:]):
+            if int(u) == int(v):
+                continue
+            if not self._edge_enabled(u, v):
+                return False
+            if not np.isfinite(self.timeline_engine.move_time(u, v, speed)):
+                return False
+        return True
+
+    def determine_priority_at_conflict_time(
+            self,
+            conflict: ConflictDetail,
+            states: Dict[int, AGVState]
+    ) -> Tuple[int, int, AGVStateAtTime, AGVStateAtTime]:
+        if len(conflict.agv_ids) < 2:
+            raise ValueError("冲突AGV数量不足2")
+
+        a1_id, a2_id = conflict.agv_ids[0], conflict.agv_ids[1]
+        s1, s2 = states[a1_id], states[a2_id]
+        t_conf = float(conflict.time_info.get("conflict_start", 0.0))
+
+        s1_at = self.timeline_engine.locate_agv_at_time(a1_id, t_conf)
+        s2_at = self.timeline_engine.locate_agv_at_time(a2_id, t_conf)
+
+        elevator_override = self._elevator_priority_override(a1_id, a2_id, s1_at, s2_at)
+        if elevator_override is not None:
+            return elevator_override
+
+        rollback_override = self._rollback_priority_override(t_conf, a1_id, a2_id, s1_at, s2_at)
+        if rollback_override is not None:
+            return rollback_override
+
+
+        local_override = self._local_oscillation_priority_override(
+            conflict,
+            states,
+            t_conf,
+            {int(a1_id): s1_at, int(a2_id): s2_at}
+        )
+        if local_override is not None:
+            return local_override
+
+        # An opposite-edge maneuver must still be executable at its entry.
+        # Special priority overrides above retain their precedence; the edge
+        # handler rejects an override whose selected low AGV cannot act.
+        opposite_edge = (
+            conflict.type == ConflictType.EDGE_OCCUPY
+            and not bool(conflict.time_info.get("same_direction", True))
+        )
+        if opposite_edge:
+            can1 = self._opposite_edge_entry_state(conflict, a1_id) is not None
+            can2 = self._opposite_edge_entry_state(conflict, a2_id) is not None
+            if can1 != can2:
+                if can1:
+                    return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+                return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
+
+        # A same-direction conflict already has a physical front/rear order.
+        # Keep the existing reservation-order rule so a higher-priority rear
+        # AGV never makes the leading AGV wait in the shared lane.
+        priority1 = int(getattr(s1, "task_priority", 1) or 1)
+        priority2 = int(getattr(s2, "task_priority", 1) or 1)
+        priority1 = priority1 if priority1 in (1, 2, 3) else 1
+        priority2 = priority2 if priority2 in (1, 2, 3) else 1
+        if conflict.type != ConflictType.NODE_SAME_DIRECTION:
+            if priority1 != priority2:
+                if priority1 > priority2:
+                    return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
+                return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+
+        # Establish the fixed order before applying the existing conflict rules.
+        fixed_order = (a1_id, a2_id) if a1_id < a2_id else (a2_id, a1_id)
+        if priority1 == priority2 and s1.path[-1] != s2.path[-1]:
+            boundaries = self.timeline_engine.rms_replan_start_indices
+            passes1 = s2.path[-1] in s1.path[boundaries.get(a1_id, 0):]
+            passes2 = s1.path[-1] in s2.path[boundaries.get(a2_id, 0):]
+            if passes1 != passes2:
+                fixed_order = (a1_id, a2_id) if passes1 else (a2_id, a1_id)
+        fixed_states = (s1_at, s2_at) if fixed_order[0] == a1_id else (s2_at, s1_at)
+
+        same_direction = (
+            conflict.type == ConflictType.NODE_SAME_DIRECTION
+            or (conflict.type == ConflictType.EDGE_OCCUPY
+                and bool(conflict.time_info.get("same_direction", True)))
+        )
+        if not same_direction:
+            return self._apply_active_yield_constraint(*fixed_order, *fixed_states)
+
+        node_window_priority = self._determine_node_priority_by_window_start(conflict, fixed_order)
+        if node_window_priority is not None:
+            high_id, low_id = node_window_priority
+            high_at = s1_at if int(high_id) == int(a1_id) else s2_at
+            low_at = s1_at if int(low_id) == int(a1_id) else s2_at
+            return self._apply_active_yield_constraint(high_id, low_id, high_at, low_at)
+
+        ti = conflict.time_info if isinstance(conflict.time_info, dict) else {}
+        try:
+            w1 = ti.get("agv1_window", None)
+            w2 = ti.get("agv2_window", None)
+            start1 = float(w1[0])
+            start2 = float(w2[0])
+        except Exception:
+            start1 = start2 = float(t_conf)
+
+        eps = 1e-6
+        if start1 < start2 - eps:
+            return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
+        if start2 < start1 - eps:
+            return self._apply_active_yield_constraint(a2_id, a1_id, s2_at, s1_at)
+        return self._apply_active_yield_constraint(*fixed_order, *fixed_states)
+
+    def _rollback_priority_override(
+            self,
+            t_conf: float,
+            a1_id: int,
+            a2_id: int,
+            s1_at: AGVStateAtTime,
+            s2_at: AGVStateAtTime
+    ) -> Optional[Tuple[int, int, AGVStateAtTime, AGVStateAtTime]]:
+        if self.timeline_engine is None or not hasattr(self.timeline_engine, "get_active_rollback_info"):
+            return None
+        info1 = self.timeline_engine.get_active_rollback_info(int(a1_id), float(t_conf))
+        info2 = self.timeline_engine.get_active_rollback_info(int(a2_id), float(t_conf))
+        if not info1 and not info2:
+            return None
+        if info1 and not info2:
+            return int(a1_id), int(a2_id), s1_at, s2_at
+        if info2 and not info1:
+            return int(a2_id), int(a1_id), s2_at, s1_at
+
+        def _rank(agv_id: int, info: Dict) -> Tuple[float, int]:
+            try:
+                start = float(info.get("start_time", 0.0))
+            except Exception:
+                start = 0.0
+            return start, int(agv_id)
+
+        if _rank(a1_id, info1) <= _rank(a2_id, info2):
+            return int(a1_id), int(a2_id), s1_at, s2_at
+        return int(a2_id), int(a1_id), s2_at, s1_at
+
+    def get_action_node(self, s: AGVStateAtTime) -> Optional[int]:
+        if s.current_position_type == "node":
+            return s.current_node
+        if s.current_position_type == "edge" and s.current_edge is not None:
+            return s.current_edge[1]
+        return None
+
+    def _normalize_predictive_action_state(self, st: AGVStateAtTime, conflict_time: float) -> AGVStateAtTime:
+        boundary = self.timeline_engine.rms_replan_start_indices.get(int(st.agv_id), 0)
+        action_index = int(st.path_index) + (1 if st.current_position_type == 'edge' else 0)
+        if action_index <= boundary:
+            # The controller will finish its issued prefix even during planning.
+            timeline = self.timeline_engine.timelines[int(st.agv_id)]
+            execution = self.timeline_engine.rms_execution_profiles.get(int(st.agv_id), {})
+            ready_at = float(timeline.arrival_times[boundary]) + float(
+                execution.get('fixed_waits', {}).get(boundary, 0.0)
+            )
+            return AGVStateAtTime(
+                agv_id=st.agv_id, current_position_type='node', current_node=st.path[boundary],
+                current_edge=None, edge_progress=None, path_index=boundary,
+                path=list(st.path), speed=st.speed,
+                action_ready_delay=max(0.0, ready_at - float(conflict_time)))
+        return st
+
+    def _action_occurrence(self, st: AGVStateAtTime) -> Optional[int]:
+        action_index = int(st.path_index)
+        if st.current_position_type == "edge" and st.current_edge is not None:
+            action_index += 1
+        return self._occurrence_at_index(
+            st.path,
+            action_index
+        )
+
+    def _region_exit_priority_ids(self, conflict: ConflictDetail,
+                                  st1: AGVStateAtTime,
+                                  st2: AGVStateAtTime,
+                                  normal_high_id: int,
+                                  normal_low_id: int) -> Optional[Tuple[int, int]]:
+        """Protect a normally-low AGV only while it still occupies its exit region."""
+        state_by_id = {int(st1.agv_id): st1, int(st2.agv_id): st2}
+        normal_high_id = int(normal_high_id)
+        normal_low_id = int(normal_low_id)
+        low_state = state_by_id.get(normal_low_id)
+        high_state = state_by_id.get(normal_high_id)
+        if low_state is None or high_state is None:
+            return None
+
+        region_id = 0
+        if low_state.current_position_type == "node" and low_state.current_node is not None:
+            region_id = int(self.node_to_control_region.get(int(low_state.current_node), 0))
+        elif low_state.current_position_type == "edge" and low_state.current_edge is not None:
+            edge_start, _ = map(int, low_state.current_edge)
+            region_id = int(self.node_to_control_region.get(edge_start, 0))
+        if region_id <= 0:
+            return None
+
+        high_idx = self._extract_conflict_path_index(conflict, normal_high_id)
+        high_path = list(high_state.path or [])
+        if high_idx is None or not high_path:
+            return None
+        high_idx = max(0, min(int(high_idx), len(high_path) - 1))
+
+        def _rid(node: int) -> int:
+            return int(self.node_to_control_region.get(int(node), 0))
+
+        for i in range(max(0, high_idx - 1), len(high_path) - 1):
+            if _rid(high_path[i]) != region_id and _rid(high_path[i + 1]) == region_id:
+                return normal_low_id, normal_high_id
+        return None
+
+    def _get_action_neighbors(self, action_node: int) -> List[Tuple[int, float]]:
+        neighbors = []
+        reachable_indices = np.where(self.map_data["reachable"][action_node, :] == 1)[0]
+        for nb in reachable_indices:
+            nb = int(nb)
+            if nb == action_node:
+                continue
+            r, c = divmod(nb, self.cols)
+            if not bool(self.map_data["node_enabled"][r, c]):
+                continue
+            if not self._edge_enabled(action_node, nb):
+                continue
+            d = self._edge_cost(action_node, nb)
+            if d < 0:
+                continue
+            neighbors.append((nb, d))
+        return neighbors
+
+    def _extract_conflict_path_index(self, conflict: Optional[ConflictDetail], agv_id: int) -> Optional[int]:
+        """从 ConflictDetail.time_info 中提取指定 AGV 在本次冲突里的路径位置。"""
+        if conflict is None or not isinstance(conflict.time_info, dict):
+            return None
+        ti = conflict.time_info
+        try:
+            agv_id = int(agv_id)
+        except Exception:
+            return None
+
+        # 节点冲突字段
+        for prefix in ("agv1", "agv2"):
+            if ti.get(f"{prefix}_id") == agv_id and ti.get(f"{prefix}_path_index") is not None:
+                try:
+                    return int(ti.get(f"{prefix}_path_index"))
+                except Exception:
+                    return None
+
+        # 边冲突字段：edge_index 表示边的起点 index；重合段判断时后续会同时考虑 index 和 index+1
+        for prefix in ("agv1", "agv2"):
+            if ti.get(f"{prefix}_id") == agv_id and ti.get(f"{prefix}_edge_index") is not None:
+                try:
+                    return int(ti.get(f"{prefix}_edge_index"))
+                except Exception:
+                    return None
+        return None
+
+    def _opposite_overlap_segment_nodes(
+            self,
+            low_path: List[int],
+            high_path: List[int],
+            low_ref_idx: Optional[int] = None,
+            high_ref_idx: Optional[int] = None,
+            action_node: Optional[int] = None
+    ) -> set:
+        """
+        计算两条路径的“相向重合段”节点集合。
+
+        这里不再使用“候选点是否在高/低优先级完整路径中”作为排除条件，
+        而是只排除当前冲突对应的相向重合段。
+
+        逻辑：枚举 low_path[i:] 与 high_path[j:] 的反向连续匹配段，即：
+            low_path[i + k] == high_path[j - k]
+        然后优先选择包含本次冲突 path_index / edge_index 的段；若缺少 index，
+        则选择包含 action_node 的最长反向重合段。
+        """
+        low = [int(x) for x in (low_path or [])]
+        high = [int(x) for x in (high_path or [])]
+        if not low or not high:
+            return set()
+
+        candidates = []  # (low_start, low_end, high_start, high_end, nodes)
+        for i in range(len(low)):
+            for j in range(len(high)):
+                if low[i] != high[j]:
+                    continue
+                a, b = i, j
+                nodes = []
+                while a < len(low) and b >= 0 and int(low[a]) == int(high[b]):
+                    nodes.append(int(low[a]))
+                    a += 1
+                    b -= 1
+                if nodes:
+                    candidates.append((i, a - 1, b + 1, j, set(nodes)))
+
+        if not candidates:
+            return set()
+
+        def _contains_low(c):
+            ls, le, _, _, _ = c
+            if low_ref_idx is None:
+                return False
+            refs = {int(low_ref_idx)}
+            # 边冲突时 edge_index 是起点，边终点也属于重合段参考
+            if int(low_ref_idx) + 1 < len(low):
+                refs.add(int(low_ref_idx) + 1)
+            return any(ls <= r <= le for r in refs)
+
+        def _contains_high(c):
+            _, _, hs, he, _ = c
+            if high_ref_idx is None:
+                return False
+            refs = {int(high_ref_idx)}
+            if int(high_ref_idx) + 1 < len(high):
+                refs.add(int(high_ref_idx) + 1)
+            return any(hs <= r <= he for r in refs)
+
+        def _contains_action(c):
+            if action_node is None:
+                return False
+            return int(action_node) in c[4]
+
+        # 优先选择同时包含本次低/高 AGV 冲突位置的重合段
+        ranked = []
+        for c in candidates:
+            score = 0
+            if _contains_low(c):
+                score += 4
+            if _contains_high(c):
+                score += 4
+            if _contains_action(c):
+                score += 2
+            score += len(c[4]) * 0.01
+            ranked.append((score, c))
+
+        ranked.sort(key=lambda x: x[0], reverse=True)
+        best_score, best = ranked[0]
+        # 如果完全没有参考命中，避免误把整条路径公共点都当作本次重合段。
+        if best_score < 2:
+            return set()
+        return set(best[4])
+
+
+    def _conflict_start_time(self, conflict: Optional[ConflictDetail]) -> float:
+        if conflict is None or not isinstance(getattr(conflict, "time_info", None), dict):
+            return 0.0
+        ti = conflict.time_info
+        for k in ("conflict_start", "start", "time", "t"):
+            if ti.get(k) is not None:
+                try:
+                    return float(ti.get(k))
+                except Exception:
+                    pass
+        # 兼容窗口字段：[start, end]
+        for k in ("agv1_window", "agv2_window", "low_window", "high_window"):
+            v = ti.get(k)
+            if isinstance(v, (list, tuple)) and len(v) >= 1:
+                try:
+                    return float(v[0])
+                except Exception:
+                    pass
+        return 0.0
+
+    def _high_priority_future_nodes(
+            self,
+            high_path: List[int],
+            high_ref_idx: Optional[int]
+    ) -> set:
+        """
+        高优先级后续路径节点集合。
+
+        普通避让点不能落在高优先级AGV后续将经过的节点上，
+        否则低优先级AGV去该点等待仍可能制造新的节点/区域冲突。
+        若无法定位 high_ref_idx，则保守使用高优先级完整路径。
+        """
+        high = [int(x) for x in (high_path or [])]
+        if not high:
+            return set()
+        if high_ref_idx is None:
+            return set(high)
+        try:
+            idx = max(0, min(int(high_ref_idx), len(high) - 1))
+        except Exception:
+            return set(high)
+        return set(high[idx:])
+
+    def _high_priority_future_nodes_by_time(
+            self,
+            high_path: List[int],
+            high_agv_id: Optional[int],
+            conflict: Optional[ConflictDetail],
+            fallback_ref_idx: Optional[int]
+    ) -> set:
+        high = [int(x) for x in (high_path or [])]
+        if not high:
+            return set()
+        if self.timeline_engine is None or high_agv_id is None:
+            return self._high_priority_future_nodes(high, fallback_ref_idx)
+        try:
+            t = self._conflict_start_time(conflict)
+            st = self.timeline_engine.locate_agv_at_time(int(high_agv_id), float(t))
+            idx = int(st.path_index)
+            if st.current_position_type == "edge":
+                idx += 1
+            idx = max(0, min(idx, len(high) - 1))
+            return set(high[idx:])
+        except Exception:
+            return self._high_priority_future_nodes(high, fallback_ref_idx)
+
+    def _low_passed_nodes_for_yield(self, low_agv_state: AGVStateAtTime) -> set:
+        path = [int(x) for x in (getattr(low_agv_state, "path", None) or [])]
+        if not path:
+            return set()
+        try:
+            idx = int(getattr(low_agv_state, "path_index", 0))
+        except Exception:
+            idx = 0
+        idx = max(0, min(idx, len(path) - 1))
+        if getattr(low_agv_state, "current_position_type", "") == "edge":
+            end = idx + 1
+        else:
+            end = idx
+        return set(path[:max(0, min(end, len(path)))])
+
+    def _low_passed_original_nodes_for_yield(
+            self,
+            low_agv_state: AGVStateAtTime,
+            action_node: int,
+            low_original_path: Optional[List[int]]
+    ) -> set:
+        original = [int(x) for x in (low_original_path or [])]
+        if not original:
+            return self._low_passed_nodes_for_yield(low_agv_state)
+
+        path = [int(x) for x in (getattr(low_agv_state, "path", None) or [])]
+        try:
+            prefer = int(getattr(low_agv_state, "path_index", 0))
+        except Exception:
+            prefer = 0
+        if getattr(low_agv_state, "current_position_type", "") == "edge":
+            prefer += 1
+        prefer = max(0, min(prefer, len(path) - 1)) if path else 0
+
+        action_node = int(action_node)
+        candidates = [i for i, n in enumerate(original) if int(n) == action_node]
+
+        original_idx = None
+        if candidates:
+            next_node = int(path[prefer + 1]) if path and prefer + 1 < len(path) else None
+            if next_node is not None:
+                matched = [
+                    i for i in candidates
+                    if i + 1 < len(original) and int(original[i + 1]) == next_node
+                ]
+                if matched:
+                    original_idx = matched[0]
+
+            if original_idx is None:
+                prev_node = int(path[prefer - 1]) if path and prefer - 1 >= 0 else None
+                if prev_node is not None:
+                    matched = [
+                        i for i in candidates
+                        if i - 1 >= 0 and int(original[i - 1]) == prev_node
+                    ]
+                    if matched:
+                        original_idx = matched[0]
+
+            if original_idx is None:
+                original_idx = candidates[0]
+        elif path:
+            neighbors = []
+            if prefer - 1 >= 0:
+                neighbors.append(int(path[prefer - 1]))
+            if prefer + 1 < len(path):
+                neighbors.append(int(path[prefer + 1]))
+            for nb in neighbors:
+                if nb in original:
+                    original_idx = original.index(nb)
+                    break
+
+        if original_idx is None:
+            return self._low_passed_nodes_for_yield(low_agv_state)
+        return set(original[:max(0, int(original_idx))])
+
+    def _high_current_approach_nodes(
+            self,
+            high_agv_id: Optional[int],
+            conflict: Optional[ConflictDetail],
+            action_node: int
+    ) -> set:
+        """Nodes the low-priority AGV must not use for local side-yield.
+
+        If the high-priority AGV is currently moving from U -> action_node,
+        U is the approach node, not a valid side-yield target.
+        """
+        if self.timeline_engine is None or high_agv_id is None:
+            return set()
+        try:
+            t = self._conflict_start_time(conflict)
+            st = self.timeline_engine.locate_agv_at_time(int(high_agv_id), float(t))
+        except Exception:
+            return set()
+        if st is None or st.current_position_type != "edge" or st.current_edge is None:
+            return set()
+        try:
+            u, v = int(st.current_edge[0]), int(st.current_edge[1])
+            action_node = int(action_node)
+        except Exception:
+            return set()
+        if v == action_node:
+            return {u}
+        return set()
+
+    def _node_free_for_yield(
+            self,
+            yield_node: int,
+            check_time: float,
+            low_agv_id: Optional[int]
+    ) -> Tuple[bool, str]:
+        if self.timeline_engine is None:
+            return True, ""
+        yield_node = int(yield_node)
+        for agv_id in list(getattr(self.timeline_engine, "timelines", {}).keys()):
+            try:
+                agv_id = int(agv_id)
+                if low_agv_id is not None and agv_id == int(low_agv_id):
+                    continue
+                st = self.timeline_engine.locate_agv_at_time(agv_id, float(check_time))
+            except Exception:
+                continue
+            if st is None:
+                continue
+            if st.current_position_type == "node" and st.current_node is not None:
+                if int(st.current_node) == yield_node:
+                    return False, f"node occupied by AGV{agv_id} at {float(check_time):.2f}"
+        return True, ""
+
+    def _node_reservation_free_for_yield(
+            self,
+            yield_node: int,
+            start_time: float,
+            end_time: float,
+            low_agv_id: Optional[int]
+    ) -> Tuple[bool, str]:
+        if self.timeline_engine is None:
+            return True, ""
+        try:
+            yield_node = int(yield_node)
+            start_time = float(start_time)
+            end_time = float(end_time)
+        except Exception:
+            return True, ""
+        if not np.isfinite(start_time) or not np.isfinite(end_time):
+            return True, ""
+        if end_time < start_time:
+            start_time, end_time = end_time, start_time
+
+        candidate_ids = {
+            int(window.agv_id)
+            for window in getattr(self.timeline_engine, "node_occupy", {}).get(yield_node, [])
+        }
+        for agv_id, tl in getattr(self.timeline_engine, "timelines", {}).items():
+            try:
+                agv_id = int(agv_id)
+                if low_agv_id is not None and agv_id == int(low_agv_id):
+                    continue
+                if agv_id not in candidate_ids:
+                    continue
+            except Exception:
+                continue
+            for w in getattr(tl, "node_windows", {}).get(yield_node, []):
+                try:
+                    ws, we = float(w.start), float(w.end)
+                except Exception:
+                    continue
+                if max(start_time, ws) <= min(end_time, we):
+                    return (
+                        False,
+                        f"node preoccupied by AGV{agv_id} at [{ws:.2f}, {we:.2f}]"
+                    )
+        return True, ""
+
+    def _control_region_free_for_yield(
+            self,
+            yield_node: int,
+            check_time: float,
+            low_agv_id: Optional[int],
+            start_time: Optional[float] = None,
+            end_time: Optional[float] = None
+    ) -> Tuple[bool, str]:
+        region_id = int(self.node_to_control_region.get(int(yield_node), 0))
+        if region_id <= 0 or self.timeline_engine is None:
+            return True, ""
+
+        if start_time is not None and end_time is not None:
+            try:
+                start_time = float(start_time)
+                end_time = float(end_time)
+            except (TypeError, ValueError):
+                start_time = end_time = None
+            if (
+                    start_time is not None
+                    and end_time is not None
+                    and np.isfinite(start_time)
+                    and np.isfinite(end_time)
+            ):
+                if end_time < start_time:
+                    start_time, end_time = end_time, start_time
+                region_nodes = {
+                    int(node)
+                    for node in self.control_region_to_nodes.get(region_id, [])
+                }
+                for agv_id, tl in list(getattr(self.timeline_engine, "timelines", {}).items()):
+                    try:
+                        agv_id = int(agv_id)
+                        if low_agv_id is not None and agv_id == int(low_agv_id):
+                            continue
+                    except Exception:
+                        continue
+                    node_windows = getattr(tl, "node_windows", {})
+                    for node in region_nodes:
+                        for w in node_windows.get(node, []):
+                            try:
+                                ws, we = float(w.start), float(w.end)
+                            except Exception:
+                                continue
+                            if max(start_time, ws) <= min(end_time, we):
+                                return (
+                                    False,
+                                    f"control region {region_id} preoccupied by AGV{agv_id} "
+                                    f"at node {node} [{ws:.2f}, {we:.2f}]"
+                                )
+
+        for agv_id in list(getattr(self.timeline_engine, "timelines", {}).keys()):
+            try:
+                agv_id = int(agv_id)
+                if low_agv_id is not None and agv_id == int(low_agv_id):
+                    continue
+                st = self.timeline_engine.locate_agv_at_time(agv_id, float(check_time))
+            except Exception:
+                continue
+            if st is None:
+                continue
+
+            occupied_region = 0
+            if st.current_position_type == "node" and st.current_node is not None:
+                occupied_region = int(self.node_to_control_region.get(int(st.current_node), 0))
+            elif st.current_position_type == "edge" and st.current_edge is not None:
+                _, v = st.current_edge
+                occupied_region = int(self.node_to_control_region.get(int(v), 0))
+
+            if occupied_region == region_id:
+                return False, f"control region {region_id} occupied by AGV{agv_id} at {float(check_time):.2f}"
+
+        return True, ""
+
+    def find_local_yield_neighbor(
+            self,
+            action_node: int,
+            high_path: List[int],
+            low_agv_state: AGVStateAtTime,
+            conflict: Optional[ConflictDetail] = None,
+            high_agv_id: Optional[int] = None,
+            low_agv_id: Optional[int] = None,
+            low_original_path: Optional[List[int]] = None
+    ) -> Tuple[Optional[int], str]:
+        low_path = [int(x) for x in (getattr(low_agv_state, "path", None) or [])]
+        if low_agv_id is None:
+            low_agv_id = getattr(low_agv_state, "agv_id", None)
+        high_ref = self._extract_conflict_path_index(conflict, high_agv_id) if high_agv_id is not None else None
+        high_future_nodes = self._high_priority_future_nodes_by_time(high_path or [], high_agv_id, conflict, high_ref)
+        high_approach_nodes = self._high_current_approach_nodes(high_agv_id, conflict, action_node)
+        low_passed_nodes = self._low_passed_original_nodes_for_yield(
+            low_agv_state, int(action_node), low_original_path
+        )
+        conflict_start = self._conflict_start_time(conflict)
+        ready_time = self.timeline_engine.low_ready_time_from_state(low_agv_state) if self.timeline_engine is not None else 0.0
+        action_leave_time = float(conflict_start) + max(0.0, float(ready_time))
+        speed = float(getattr(low_agv_state, "speed", 1.0) or 1.0)
+
+        best_node, best_cost = None, float("inf")
+        rejected_reasons = []
+        for nb, go_cost in self._get_action_neighbors(action_node):
+            nb = int(nb)
+            if nb in self.forbidden_nodes:
+                rejected_reasons.append(f"{nb}:forbidden")
+                continue
+            if nb in low_passed_nodes:
+                rejected_reasons.append(f"{nb}:in low passed path")
+                continue
+            if nb in high_future_nodes:
+                rejected_reasons.append(f"{nb}:in high future path")
+                continue
+            if nb in high_approach_nodes:
+                rejected_reasons.append(f"{nb}:in high approach edge")
+                continue
+            if not self._edge_enabled(nb, action_node):
+                rejected_reasons.append(f"{nb}:no return edge")
+                continue
+            back_cost = self._edge_cost(nb, action_node)
+            if back_cost < 0:
+                rejected_reasons.append(f"{nb}:invalid return cost")
+                continue
+            go_time = self.timeline_engine.move_time(action_node, nb, speed)
+            if not np.isfinite(go_time):
+                go_time = float(go_cost) / speed if speed > 0 else float("inf")
+            check_time = float(action_leave_time) + max(0.0, float(go_time))
+            if self._edge_enabled(nb, action_node):
+                back_time = self.timeline_engine.move_time(nb, action_node, speed)
+                if not np.isfinite(back_time):
+                    back_time = max(0.0, float(back_cost) / speed) if speed > 0 else float("inf")
+            else:
+                back_time = go_time
+            lock_end_time = check_time + max(0.0, float(back_time))
+            reservation_ok, reservation_msg = self._node_reservation_free_for_yield(
+                nb, action_leave_time, lock_end_time, low_agv_id
+            )
+            if not reservation_ok:
+                rejected_reasons.append(f"{nb}:{reservation_msg}")
+                continue
+            node_ok, node_msg = self._node_free_for_yield(nb, check_time, low_agv_id)
+            if not node_ok:
+                rejected_reasons.append(f"{nb}:{node_msg}")
+                continue
+            region_ok, region_msg = self._control_region_free_for_yield(
+                nb, check_time, low_agv_id, action_leave_time, lock_end_time
+            )
+            if not region_ok:
+                rejected_reasons.append(f"{nb}:{region_msg}")
+                continue
+            rt = float(go_cost) + float(back_cost)
+            if rt < best_cost:
+                best_cost, best_node = rt, nb
+
+        if best_node is None:
+            detail = "; ".join(rejected_reasons[:8])
+            if len(rejected_reasons) > 8:
+                detail += f"; ... total {len(rejected_reasons)} rejected"
+            return None, f"local yield_node unavailable: {detail}"
+        return best_node, ""
+
+    def find_rollback_yield_neighbor(
+            self,
+            rollback_node: int,
+            high_path: List[int],
+            overlap_nodes: set,
+            high_ref_idx: Optional[int] = None,
+            rollback_arrival_time: Optional[float] = None,
+            speed: float = 1.0,
+            low_agv_id: Optional[int] = None
+    ) -> Tuple[Optional[int], str]:
+        rollback_node = int(rollback_node)
+        overlap_nodes = {int(x) for x in (overlap_nodes or set())}
+        high_future_nodes = self._high_priority_future_nodes(high_path or [], high_ref_idx)
+        speed = float(speed or 1.0)
+
+        best_node, best_cost = None, float("inf")
+        rejected_reasons = []
+        for nb, go_cost in self._get_action_neighbors(rollback_node):
+            nb = int(nb)
+            if nb in overlap_nodes:
+                rejected_reasons.append(f"{nb}:in overlap_segment")
+                continue
+            if nb in high_future_nodes:
+                rejected_reasons.append(f"{nb}:in high future path")
+                continue
+            if nb in self.forbidden_nodes:
+                rejected_reasons.append(f"{nb}:forbidden")
+                continue
+            if not self._edge_enabled(nb, rollback_node):
+                rejected_reasons.append(f"{nb}:no return edge")
+                continue
+            back_cost = self._edge_cost(nb, rollback_node)
+            if back_cost < 0:
+                rejected_reasons.append(f"{nb}:invalid return cost")
+                continue
+            go_time = self.timeline_engine.move_time(rollback_node, nb, speed)
+            if not np.isfinite(go_time):
+                go_time = float(go_cost) / speed if speed > 0 else float("inf")
+            check_time = (0.0 if rollback_arrival_time is None else float(rollback_arrival_time)) + max(0.0, float(go_time))
+            node_ok, node_msg = self._node_free_for_yield(nb, check_time, low_agv_id)
+            if not node_ok:
+                rejected_reasons.append(f"{nb}:{node_msg}")
+                continue
+            region_ok, region_msg = self._control_region_free_for_yield(nb, check_time, low_agv_id)
+            if not region_ok:
+                rejected_reasons.append(f"{nb}:{region_msg}")
+                continue
+            rt = float(go_cost) + float(back_cost)
+            if rt < best_cost:
+                best_cost, best_node = rt, nb
+
+        if best_node is None:
+            detail = "; ".join(rejected_reasons[:8])
+            if len(rejected_reasons) > 8:
+                detail += f"; ... total {len(rejected_reasons)} rejected"
+            return None, f"rollback yield_node unavailable: {detail}"
+        return best_node, ""
+
+    def _split_prefix_suffix_by_time_state(
+            self,
+            s: AGVState,
+            st: AGVStateAtTime,
+            action_node: int
+    ) -> Tuple[List[int], List[int]]:
+        if not s.path:
+            return [], []
+
+        idx = st.path_index if st.current_position_type == "node" else st.path_index + 1
+        idx = max(0, min(idx, len(s.path) - 1))
+
+        if s.path[idx] != action_node:
+            candidates = [i for i, n in enumerate(s.path) if n == action_node]
+            if not candidates:
+                return s.path[:], []
+            idx = min(candidates, key=lambda i: abs(i - idx))
+
+        return s.path[:idx + 1], s.path[idx + 1:]
+
+    @staticmethod
+    def _compact(path: List[int]) -> List[int]:
+        # 不再压缩相邻重复节点。
+        # 在本系统中，重复节点可能表示同一物理节点的不同 occurrence/等待锚点；
+        # 压缩会把 110->109->109[等待]->110 错改成 110->109->110，
+        # 从而导致等待注入和后续冲突检测错位。
+        return list(path or [])
+
+    def build_local_detour_and_return_path(
+            self,
+            s: AGVState,
+            st_low: AGVStateAtTime,
+            action_node: int,
+            yield_node: int
+    ) -> List[int]:
+        prefix, suffix = self._split_prefix_suffix_by_time_state(s, st_low, action_node)
+        action_occurrence = self._occurrence_at_index(s.path, len(prefix) - 1)
+        for order in self._active_local_yield_order.values():
+            if (order["low_id"] == s.agv_id
+                    and order["low_path"] == tuple(s.path)
+                    and order["action_node"] == action_node
+                    and order["action_occurrence"] == action_occurrence
+                    and order["yield_node"] == yield_node
+                    and suffix[:2] == [yield_node, action_node]):
+                # The same maneuver at the same occurrence is already present.
+                return s.path[:]
+        return self._compact(prefix + [yield_node, action_node] + suffix)
+
+    # ===== 结果构建 =====
+    def generate_wait_plan(
+            self,
+            s: AGVState,
+            priority: str,
+            action_node: int,
+            start_t: float,
+            end_t: float,
+            reason: str,
+            action_occurrence: Optional[int] = None
+    ) -> ReplanResult:
+        wt = max(0.0, float(end_t) - float(start_t))
+
+        return self._mk_result(
+            agv_id=s.agv_id,
+            priority=priority,
+            strategy="wait",
+            status="success",
+            feasible=True,
+            requested_strategy="wait",
+            wait_time=wt,
+            new_path=s.path[:],
+            action_node=action_node,
+            action_occurrence=(
+                action_occurrence if action_occurrence is not None
+                else self._occurrence_for_action_at_time(s, action_node, start_t)
+            ),
+            wait_node=action_node,
+            yield_node=None,
+            yield_occurrence=None,
+            wait_start_time=start_t,
+            wait_end_time=end_t,
+            yield_maneuver_time=0.0,
+            yield_wait_time=0.0,
+            yield_total_extra_time=0.0,
+            resume_node=action_node,
+            resume_action_time=end_t,
+            reason=reason
+        )
+
+    def _path_index_for_state_action(self, path: List[int], st: AGVStateAtTime, action_node: int) -> Optional[int]:
+        """定位当前策略动作点在路径中的 index；重复节点时优先使用状态 index。"""
+        if not path:
+            return None
+        prefer = st.path_index if st.current_position_type == "node" else st.path_index + 1
+        prefer = max(0, min(int(prefer), len(path) - 1))
+        if int(path[prefer]) == int(action_node):
+            return prefer
+        candidates = [i for i, n in enumerate(path) if int(n) == int(action_node)]
+        if not candidates:
+            return None
+        return min(candidates, key=lambda i: abs(i - prefer))
+
+    def _path_travel_time(self, nodes: List[int], speed: float) -> float:
+        total = 0.0
+        for u, v in zip(nodes, nodes[1:]):
+            mt = self.timeline_engine.move_time(int(u), int(v), speed)
+            if not np.isfinite(mt):
+                return float("inf")
+            total += float(mt)
+        return total
+
+    def _occurrence_at_index(self, path: List[int], idx: int) -> Optional[int]:
+        if not path or idx is None or idx < 0 or idx >= len(path):
+            return None
+        return self._build_occ_list(path)[idx][1]
+
+    def _original_action_index(self, s: AGVState, action_node: int, action_idx: int) -> Optional[int]:
+        """Locate action_node on the unmodified task path for rollback direction only."""
+        original = [int(x) for x in (getattr(s, "original_path", None) or [])]
+        current = [int(x) for x in (s.path or [])]
+        if not original:
+            return None
+        action_node = int(action_node)
+        candidates = [i for i, n in enumerate(original) if int(n) == action_node]
+        if not candidates:
+            return None
+
+        next_node = None
+        if current and 0 <= int(action_idx) + 1 < len(current):
+            next_node = int(current[int(action_idx) + 1])
+        if next_node is not None:
+            forward = [i for i in candidates if i + 1 < len(original) and int(original[i + 1]) == next_node]
+            if forward:
+                return forward[0]
+
+        prev_node = None
+        if current and 0 <= int(action_idx) - 1 < len(current):
+            prev_node = int(current[int(action_idx) - 1])
+        if prev_node is not None:
+            backward = [i for i in candidates if i - 1 >= 0 and int(original[i - 1]) == prev_node]
+            if backward:
+                return backward[0]
+
+        return candidates[0]
+
+    def _rollback_original_entry(
+            self,
+            s: AGVState,
+            action_node: int,
+            action_idx: int
+    ) -> Tuple[Optional[int], Optional[List[int]]]:
+        """
+        Return the original-path entry used by rollback.
+
+        If action_node is on original_path, the entry is action_node itself.
+        If action_node is a temporary reroute/rollback node, first step back to
+        an adjacent node that belongs to original_path, then continue rollback
+        along original_path from that entry.
+        """
+        original = [int(x) for x in (getattr(s, "original_path", None) or [])]
+        current = [int(x) for x in (s.path or [])]
+        if not original or not current:
+            return None, None
+
+        action_node = int(action_node)
+        original_idx = self._original_action_index(s, action_node, action_idx)
+        if original_idx is not None:
+            return int(original_idx), [action_node]
+
+        # A temporary strategy may have inserted several nodes before the
+        # current action point. Walk that already-built prefix backwards until
+        # it reconnects to the preserved task path, then use the task path only
+        # for choosing the actual rollback direction.
+        entry_path = [action_node]
+        for j in range(int(action_idx) - 1, -1, -1):
+            nb = int(current[j])
+            if not self._edge_enabled(entry_path[-1], nb):
+                break
+            entry_path.append(nb)
+            candidates = [i for i, n in enumerate(original) if int(n) == nb]
+            if candidates:
+                return int(candidates[0]), entry_path
+
+        return None, None
+
+    def _reverse_edges_enabled_for_nodes(self, nodes: List[int]) -> bool:
+        if not nodes or len(nodes) < 2:
+            return False
+        stationary_ok, _stationary_error = self.timeline_engine._validate_stationary_wait_encoding(nodes)
+        if not stationary_ok:
+            return False
+        for u, v in zip(nodes, nodes[1:]):
+            if int(u) == int(v):
+                continue
+            if not self._edge_enabled(int(u), int(v)):
+                return False
+            mt = self.timeline_engine.move_time(int(u), int(v), 1.0)
+            if not np.isfinite(mt):
+                return False
+        return True
+
+    def build_rollback_avoidance_path_from_original(
+            self,
+            s: AGVState,
+            action_idx: int,
+            original_entry_idx: int,
+            original_anchor_idx: int,
+            yield_node: int,
+            entry_path: Optional[List[int]] = None
+    ) -> List[int]:
+        path = [int(x) for x in (s.path or [])]
+        original = [int(x) for x in (getattr(s, "original_path", None) or [])]
+        entry_path = [int(x) for x in (entry_path or [path[action_idx]])]
+        prefix = path[:action_idx + 1]
+        rollback_back = entry_path[1:] + list(reversed(original[original_anchor_idx:original_entry_idx]))
+        rollback_node = int(original[original_anchor_idx])
+        forward_back_to_entry = original[original_anchor_idx + 1:original_entry_idx + 1]
+        # entry_path is action -> ... -> original entry.  After rollback,
+        # return over the same temporary segment before resuming its suffix.
+        forward_back_to_action = list(reversed(entry_path[:-1]))
+        suffix_after_action = path[action_idx + 1:]
+        body = (
+            prefix + rollback_back + [int(yield_node), rollback_node]
+            + forward_back_to_entry + forward_back_to_action
+        )
+        if body and suffix_after_action and int(body[-1]) == int(suffix_after_action[0]):
+            suffix_after_action = suffix_after_action[1:]
+        return self._compact(body + suffix_after_action)
+
+    def build_rollback_wait_path_from_original(
+            self,
+            s: AGVState,
+            action_idx: int,
+            original_entry_idx: int,
+            original_rollback_idx: int,
+            entry_path: Optional[List[int]] = None
+    ) -> List[int]:
+        path = [int(x) for x in (s.path or [])]
+        original = [int(x) for x in (getattr(s, "original_path", None) or [])]
+        entry_path = [int(x) for x in (entry_path or [path[action_idx]])]
+        prefix = path[:action_idx + 1]
+        rollback_back = entry_path[1:] + list(reversed(original[original_rollback_idx:original_entry_idx]))
+        forward_back_to_entry = original[original_rollback_idx + 1:original_entry_idx + 1]
+        forward_back_to_action = list(reversed(entry_path[:-1]))
+        suffix_after_action = path[action_idx + 1:]
+        body = prefix + rollback_back + forward_back_to_entry + forward_back_to_action
+        if body and suffix_after_action and int(body[-1]) == int(suffix_after_action[0]):
+            suffix_after_action = suffix_after_action[1:]
+        return self._compact(body + suffix_after_action)
+
+    def _high_leave_node_time(self, high_agv: Optional[AGVState], node: int, high_ref_idx: Optional[int]) -> Optional[float]:
+        if high_agv is None or self.timeline_engine is None:
+            return None
+        tl = self.timeline_engine.timelines.get(int(high_agv.agv_id))
+        if tl is None:
+            return None
+        path = [int(x) for x in (tl.path or [])]
+        if not path:
+            return None
+        start = 0 if high_ref_idx is None else max(0, min(int(high_ref_idx), len(path) - 1))
+        candidates = [i for i in range(start, len(path)) if path[i] == int(node)]
+        if not candidates:
+            candidates = [i for i, n in enumerate(path) if n == int(node)]
+        if not candidates:
+            return None
+        idx = candidates[0]
+        if 0 <= idx < len(tl.leave_times):
+            return float(tl.unlock_times[idx] if idx == len(path) - 1 else tl.leave_times[idx])
+        return None
+
+    def _high_leave_overlap_time(
+            self,
+            high_agv: Optional[AGVState],
+            overlap_nodes: set,
+            high_ref_idx: Optional[int]
+    ) -> Optional[float]:
+        if high_agv is None or self.timeline_engine is None:
+            return None
+        tl = self.timeline_engine.timelines.get(int(high_agv.agv_id))
+        if tl is None:
+            return None
+        path = [int(x) for x in (tl.path or [])]
+        overlap_nodes = {int(x) for x in (overlap_nodes or set())}
+        if not path or not overlap_nodes:
+            return None
+        start = 0 if high_ref_idx is None else max(0, min(int(high_ref_idx), len(path) - 1))
+        times = [
+            float(tl.unlock_times[i] if i == len(path) - 1 else tl.leave_times[i])
+            for i in range(start, min(len(path), len(tl.leave_times)))
+            if int(path[i]) in overlap_nodes
+        ]
+        if not times:
+            times = [
+                float(tl.unlock_times[i] if i == len(path) - 1 else tl.leave_times[i])
+                for i in range(0, min(len(path), len(tl.leave_times)))
+                if int(path[i]) in overlap_nodes
+        ]
+        return max(times) if times else None
+
+    def generate_rollback_avoidance_plan(
+            self,
+            s: AGVState,
+            st_low: AGVStateAtTime,
+            priority: str,
+            reason: str,
+            high_agv: Optional[AGVState] = None,
+            conflict: Optional[ConflictDetail] = None
+    ) -> ReplanResult:
+        """Rollback avoidance after normal local avoidance fails."""
+        action_node = self.get_action_node(st_low)
+        if action_node is None:
+            return self._mk_result(
+                agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
+                feasible=False, requested_strategy="rollback", wait_time=0.0, new_path=s.path[:],
+                action_node=None, action_occurrence=None, wait_node=None, yield_node=None,
+                yield_occurrence=None, resume_node=None, resume_occurrence=None, resume_action_time=None,
+                reason="rollback failed: action_node unavailable"
+            )
+
+        action_idx = self._path_index_for_state_action(s.path, st_low, int(action_node))
+        if action_idx is None:
+            return self._mk_result(
+                agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
+                feasible=False, requested_strategy="rollback", wait_time=0.0, new_path=s.path[:],
+                action_node=action_node, action_occurrence=None, wait_node=None, yield_node=None,
+                yield_occurrence=None, resume_node=action_node, resume_occurrence=None, resume_action_time=None,
+                reason="rollback failed: action occurrence unavailable"
+            )
+
+        high_path = high_agv.path if high_agv is not None else []
+        high_id = high_agv.agv_id if high_agv is not None else None
+        low_ref = self._extract_conflict_path_index(conflict, s.agv_id) if conflict is not None else None
+        high_ref = self._extract_conflict_path_index(conflict, high_id) if high_id is not None else None
+        if low_ref is None:
+            low_ref = action_idx
+
+        overlap_nodes = self._opposite_overlap_segment_nodes(
+            low_path=s.path,
+            high_path=high_path or [],
+            low_ref_idx=low_ref,
+            high_ref_idx=high_ref,
+            action_node=action_node
+        )
+        if not overlap_nodes:
+            overlap_nodes = {int(action_node)}
+
+        t_conf = float(conflict.time_info.get("conflict_start", 0.0)) if conflict is not None and conflict.time_info else 0.0
+        low_ready = self.timeline_engine.low_ready_time_from_state(st_low) if self.timeline_engine is not None else 0.0
+        low_action_start = t_conf + float(low_ready)
+
+        if int(action_node) not in overlap_nodes:
+            high_clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
+            if high_clear is None:
+                high_clear = t_conf
+            wait_start = float(low_action_start)
+            wait_end = max(wait_start, float(high_clear) + float(self.safety_interval))
+            return self.generate_wait_plan(
+                s=s,
+                priority=priority,
+                action_node=int(action_node),
+                start_t=wait_start,
+                end_t=wait_end,
+                reason="rollback: action_node outside overlap_segment, wait before rollback",
+                action_occurrence=self._occurrence_at_index(s.path, action_idx)
+            )
+
+        if action_idx <= 0:
+            return self._mk_result(
+                agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
+                feasible=False, requested_strategy="rollback", wait_time=0.0, new_path=s.path[:],
+                action_node=action_node, action_occurrence=self._occurrence_at_index(s.path, action_idx),
+                wait_node=None, yield_node=None, yield_occurrence=None,
+                resume_node=action_node, resume_occurrence=None, resume_action_time=None,
+                reason="rollback failed: no original-path node before action_node"
+            )
+
+        chosen = None
+        rejected_reasons = []
+        original = [int(x) for x in (getattr(s, "original_path", None) or [])]
+        original_entry_idx, rollback_entry_path = self._rollback_original_entry(s, int(action_node), action_idx)
+        if original and original_entry_idx is not None and original_entry_idx > 0 and rollback_entry_path:
+            for original_rollback_idx in range(int(original_entry_idx) - 1, -1, -1):
+                to_rollback_path = list(rollback_entry_path) + list(reversed(original[original_rollback_idx:original_entry_idx]))
+                if not self._reverse_edges_enabled_for_nodes(to_rollback_path):
+                    break
+                rollback_node = int(original[original_rollback_idx])
+                if rollback_node in overlap_nodes:
+                    rollback_go_time = self._path_travel_time(to_rollback_path, st_low.speed)
+                    if not np.isfinite(rollback_go_time):
+                        rollback_go_time = 0.0
+                    yield_node, err = self.find_rollback_yield_neighbor(
+                        rollback_node=rollback_node,
+                        high_path=high_path,
+                        overlap_nodes=overlap_nodes,
+                        high_ref_idx=high_ref,
+                        rollback_arrival_time=low_action_start + float(rollback_go_time),
+                        speed=st_low.speed,
+                        low_agv_id=s.agv_id
+                    )
+                    if yield_node is None:
+                        rejected_reasons.append(f"{rollback_node}:{err}")
+                        continue
+                    chosen = ("yield_original", original_rollback_idx, rollback_node, int(yield_node))
+                    break
+                chosen = ("wait_original", original_rollback_idx, rollback_node, None)
+                break
+
+        if chosen is None:
+            detail = "; ".join(rejected_reasons[:6])
+            return self._mk_result(
+                agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
+                feasible=False, requested_strategy="rollback", wait_time=0.0, new_path=s.path[:],
+                action_node=action_node,
+                action_occurrence=self._node_occurrence_in_path(s.path, action_node, prefer_index=action_idx),
+                wait_node=None, yield_node=None, yield_occurrence=None,
+                resume_node=action_node, resume_occurrence=None, resume_action_time=None,
+                reason=f"rollback failed: no valid original-path rollback node/yield node. {detail}"
+            )
+
+        mode, rollback_idx, rollback_node, yield_node = chosen
+        action_occ = self._node_occurrence_in_path(s.path, action_node, prefer_index=action_idx)
+
+        if mode == "yield_original":
+            new_path = self.build_rollback_avoidance_path_from_original(
+                s, action_idx, int(original_entry_idx), rollback_idx, int(yield_node), rollback_entry_path
+            )
+            rollback_leg = list(rollback_entry_path) + list(reversed(original[rollback_idx:int(original_entry_idx)]))
+            to_wait_path = rollback_leg + [int(yield_node)]
+            back_path = [int(yield_node), int(rollback_node)]
+            go_time = self._path_travel_time(to_wait_path, st_low.speed)
+            back_time = self._path_travel_time(back_path, st_low.speed)
+            if not np.isfinite(go_time):
+                go_time = 0.0
+            if not np.isfinite(back_time):
+                back_time = 0.0
+            wait_start = low_action_start + float(go_time)
+            high_clear = self._high_leave_node_time(high_agv, rollback_node, high_ref)
+            if high_clear is None:
+                high_clear = t_conf
+            wait_end = max(wait_start, float(high_clear) + float(self.safety_interval))
+            wait_node = int(yield_node)
+            resume_action_time = wait_end + float(back_time)
+            maneuver_time = float(go_time) + float(back_time)
+            reason_text = f"rollback: back to {rollback_node}, yield at {yield_node}, resume at rollback_node"
+        else:
+            new_path = self.build_rollback_wait_path_from_original(
+                s, action_idx, int(original_entry_idx), rollback_idx, rollback_entry_path
+            )
+            to_wait_path = list(rollback_entry_path) + list(reversed(original[rollback_idx:int(original_entry_idx)]))
+            go_time = self._path_travel_time(to_wait_path, st_low.speed)
+            if not np.isfinite(go_time):
+                go_time = 0.0
+            wait_start = low_action_start + float(go_time)
+            high_clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
+            if high_clear is None:
+                high_clear = t_conf
+            wait_end = max(wait_start, float(high_clear) + float(self.safety_interval))
+            wait_node = int(rollback_node)
+            resume_action_time = wait_end
+            maneuver_time = float(go_time)
+            yield_node = None
+            reason_text = f"rollback: left overlap_segment, wait at {rollback_node}, resume original path"
+
+        yield_idx = None
+        resume_idx = None
+        if mode == "yield_original":
+            for j in range(action_idx + 1, len(new_path)):
+                if int(new_path[j]) == int(yield_node):
+                    yield_idx = j
+                    break
+            if yield_idx is not None:
+                for j in range(yield_idx + 1, len(new_path)):
+                    if int(new_path[j]) == int(rollback_node):
+                        resume_idx = j
+                        break
+        else:
+            for j in range(action_idx + 1, len(new_path)):
+                if int(new_path[j]) == int(rollback_node):
+                    resume_idx = j
+                    break
+
+        wait_dur = max(0.0, float(wait_end) - float(wait_start))
+        yield_occ = self._occurrence_at_index(new_path, yield_idx) if yield_idx is not None else None
+        resume_occ = self._occurrence_at_index(new_path, resume_idx) if resume_idx is not None else None
+
+        return self._mk_result(
+            agv_id=s.agv_id, priority=priority, strategy="reroute", status="success",
+            feasible=True, requested_strategy="rollback", wait_time=wait_dur, new_path=new_path,
+            action_node=action_node, action_occurrence=action_occ, wait_node=wait_node,
+            yield_node=yield_node, yield_occurrence=yield_occ,
+            wait_start_time=wait_start, wait_end_time=wait_end,
+            yield_maneuver_time=maneuver_time,
+            yield_wait_time=wait_dur,
+            yield_total_extra_time=maneuver_time + wait_dur,
+            resume_node=rollback_node, resume_occurrence=resume_occ, resume_action_time=resume_action_time,
+            reason=reason_text
+        )
+
+    def generate_local_reroute_plan(
+            self,
+            s: AGVState,
+            st_low: AGVStateAtTime,
+            priority: str,
+            reason: str,
+            high_agv: Optional[AGVState] = None,
+            conflict: Optional[ConflictDetail] = None,
+            require_high_pass_yield_before_resume: bool = False,
+            strict_action_node_pass: bool = False
+    ) -> ReplanResult:
+        action_node = self.get_action_node(st_low)
+        if action_node is None:
+            return self._mk_result(
+                agv_id=s.agv_id,
+                priority=priority,
+                strategy="reroute",
+                status="failed",
+                feasible=False,
+                requested_strategy="reroute",
+                wait_time=0.0,
+                new_path=s.path[:],
+                action_node=None,
+                action_occurrence=None,
+                wait_node=None,
+                yield_node=None,
+                yield_occurrence=None,
+                wait_start_time=None,
+                wait_end_time=None,
+                yield_maneuver_time=0.0,
+                yield_wait_time=0.0,
+                yield_total_extra_time=0.0,
+                resume_node=None,
+                resume_action_time=None,
+                reason="无法确定action_node，reroute失败"
+            )
+
+        high_path = high_agv.path if high_agv is not None else []
+        # A clear action node already yields the passage; try waiting before moving away.
+        if high_agv is not None and conflict is not None and self._can_actively_yield(s.agv_id):
+            high_ref = self._extract_conflict_path_index(conflict, high_agv.agv_id)
+            future_nodes = self._high_priority_future_nodes_by_time(
+                high_path, high_agv.agv_id, conflict, high_ref)
+            if int(action_node) not in future_nodes:
+                timeline = self.timeline_engine.timelines[s.agv_id]
+                action_idx = self._path_index_for_state_action(s.path, st_low, int(action_node))
+                boundary = self.timeline_engine.rms_replan_start_indices.get(s.agv_id, 0)
+                if action_idx is not None and action_idx >= boundary:
+                    start, end = self._wait_window_from_conflict(conflict, high_agv.agv_id, st_low)
+                    start = max(float(start), float(timeline.leave_times[action_idx]))
+                    if end > start + 1e-6:
+                        node_free, _ = self._node_reservation_free_for_yield(
+                            action_node, start, end, s.agv_id)
+                        region_free, _ = self._control_region_free_for_yield(
+                            action_node, start, s.agv_id, start_time=start, end_time=end)
+                        if node_free and region_free:
+                            return self.generate_wait_plan(
+                                s, priority, action_node, start, end,
+                                reason="local avoidance: wait at clear action node",
+                                action_occurrence=self._occurrence_at_index(s.path, action_idx))
+        yield_node, err = self.find_local_yield_neighbor(
+            action_node,
+            high_path,
+            st_low,
+            conflict=conflict,
+            high_agv_id=(high_agv.agv_id if high_agv is not None else None),
+            low_agv_id=s.agv_id,
+            low_original_path=getattr(s, "original_path", None)
+        )
+        if yield_node is None:
+            # action-node 无可避让点时，不再降级等待，改为后退避让。
+            # 若后退也找不到可行节点，则返回 failed 并由上层/调度系统处理。
+            return self.generate_rollback_avoidance_plan(
+                s=s, st_low=st_low, priority=priority,
+                reason=f"避让失败，尝试后退避让: {err}",
+                high_agv=high_agv, conflict=conflict
+            )
+
+        # 构建局部避让后新路径
+        new_path = self.build_local_detour_and_return_path(s, st_low, action_node, yield_node)
+
+        # 机动时间：action->yield->action
+        go_time = self.timeline_engine.move_time(action_node, yield_node, st_low.speed)
+        if not np.isfinite(go_time):
+            go_time = 0.0
+
+        if self._edge_enabled(yield_node, action_node):
+            back_time = self.timeline_engine.move_time(yield_node, action_node, st_low.speed)
+            if not np.isfinite(back_time):
+                back_time = go_time
+        else:
+            back_time = go_time
+
+        maneuver_time = max(0.0, go_time + back_time)
+
+        # 关键：occurrence 必须绑定实际 action/yield 位置，不能只取节点第一次出现。
+        # action_node 优先按 st_low 对应的动作位置定位；yield_node 是插入在 action 后的避让点，
+        # 若重复出现则优先取 action 之后最近的那个。
+        action_prefer_idx = st_low.path_index if st_low.current_position_type == "node" else st_low.path_index + 1
+        action_occ = self._node_occurrence_in_path(new_path, action_node, prefer_index=action_prefer_idx)
+        if action_occ is None and sum(1 for n in new_path if int(n) == int(action_node)) == 1:
+            action_occ = self._node_occurrence_in_path(new_path, action_node)
+
+        yield_occ = None
+        try:
+            occ_list = self._build_occ_list(new_path)
+            action_candidates = [i for i, (n, _) in enumerate(occ_list) if int(n) == int(action_node)]
+            # 选择靠近动作位置的 action index，用于确定其后的 yield occurrence
+            if action_candidates:
+                ai = min(action_candidates, key=lambda i: abs(i - int(action_prefer_idx)))
+                for j in range(ai + 1, len(occ_list)):
+                    if int(occ_list[j][0]) == int(yield_node):
+                        yield_occ = int(occ_list[j][1])
+                        break
+            if yield_occ is None and sum(1 for n in new_path if int(n) == int(yield_node)) == 1:
+                yield_occ = self._node_occurrence_in_path(new_path, yield_node)
+        except Exception:
+            yield_occ = self._node_occurrence_in_path(new_path, yield_node)
+
+        resume_occ = None
+        try:
+            occ_list2 = self._build_occ_list(new_path)
+            if action_occ is not None:
+                seen_action = 0
+                for jj, (nn, oo) in enumerate(occ_list2):
+                    if int(nn) == int(action_node):
+                        seen_action += 1
+                        if seen_action > int(action_occ):
+                            resume_occ = int(oo)
+                            break
+            if resume_occ is None:
+                for jj, (nn, oo) in enumerate(occ_list2):
+                    if jj > int(action_prefer_idx) and int(nn) == int(action_node):
+                        resume_occ = int(oo)
+                        break
+        except Exception:
+            resume_occ = None
+
+        res = self._mk_result(
+            agv_id=s.agv_id,
+            priority=priority,
+            strategy="reroute",
+            status="success",
+            feasible=True,
+            requested_strategy="reroute",
+            wait_time=0.0,
+            new_path=new_path,
+            action_node=action_node,
+            action_occurrence=action_occ,
+            wait_node=yield_node,
+            yield_node=yield_node,
+            yield_occurrence=yield_occ,
+            wait_start_time=None,
+            wait_end_time=None,
+            yield_maneuver_time=maneuver_time,
+            yield_wait_time=0.0,
+            yield_total_extra_time=maneuver_time,
+            resume_node=action_node,
+            resume_occurrence=resume_occ,
+            resume_action_time=None,
+            reason=reason
+        )
+
+        # 若需要“高优先级通过后再恢复”，则补充等待窗口
+        if require_high_pass_yield_before_resume and high_agv is not None and conflict is not None:
+            low_ready = self.timeline_engine.low_ready_time_from_state(st_low) if self.timeline_engine is not None else 0.0
+            ws, we, ra, _, _ = self.timeline_engine.calc_wait_until_high_pass_yield_or_action(
+                conflict_time_info=conflict.time_info,
+                high_agv_id=high_agv.agv_id,
+                action_node=action_node,
+                yield_node=yield_node,
+                low_speed=st_low.speed,
+                safety_interval=self.safety_interval,
+                strict_action_node=strict_action_node_pass,
+                low_ready_time=low_ready
+            )
+            res.wait_start_time = ws
+            res.wait_end_time = we
+            res.resume_action_time = ra
+            res.yield_wait_time = max(0.0, float(we) - float(ws))
+            res.yield_total_extra_time = float(res.yield_maneuver_time) + float(res.yield_wait_time)
+            res.wait_time = res.yield_wait_time
+
+        return res
+
+    # ===== 单冲突处理 =====
+    def handle_head_on_conflict(
+            self,
+            c: ConflictDetail,
+            high_agv: AGVState,
+            low_agv: AGVState,
+            st_high: AGVStateAtTime,
+            st_low: AGVStateAtTime
+    ) -> ReplanResult:
+        conflict_node = int(c.time_info.get("node_index", -1))
+        # Wait before entering the shared route when the issued prefix permits it.
+        timeline = self.timeline_engine.timelines.get(low_agv.agv_id)
+        if conflict_node >= 0 and timeline is not None and self._can_actively_yield(low_agv.agv_id):
+            boundary = int(self.timeline_engine.rms_replan_start_indices.get(low_agv.agv_id, 0))
+            conflict_index = self._extract_conflict_path_index(c, low_agv.agv_id)
+            action_index = st_low.path_index + int(st_low.current_position_type == "edge")
+            if (0 <= boundary < len(timeline.path) and boundary <= action_index
+                    and conflict_index is not None and boundary < conflict_index):
+                wait_node = timeline.path[boundary]
+                others = [t for aid, t in self.timeline_engine.timelines.items()
+                          if aid != low_agv.agv_id]
+                # Do not wait in another route, or behind another vehicle's goal.
+                if (all(wait_node not in t.path for t in others)
+                        and all(not t.path or t.path[-1] not in timeline.path[boundary + 1:]
+                                for t in others)):
+                    start = float(timeline.leave_times[boundary])
+                    _, end = self.timeline_engine.wait_window_by_conflict_info(
+                        c.time_info, high_agv.agv_id, 0.0, self.safety_interval)
+                    if end > start + 1e-6:
+                        return self.generate_wait_plan(
+                            low_agv, "low", wait_node, start, end,
+                            reason="head_on: wait at adjustable boundary before shared route",
+                            action_occurrence=self._occurrence_at_index(timeline.path, boundary))
+        if conflict_node < 0:
+            action_node = self.get_action_node(st_low)
+            low_ready = self.timeline_engine.low_ready_time_from_state(st_low)
+            ws, we = self.timeline_engine.wait_window_by_conflict_info(
+                c.time_info, high_agv.agv_id, low_ready, self.safety_interval
+            )
+            return self.generate_wait_plan(
+                s=low_agv, priority="low", action_node=action_node if action_node is not None else 0,
+                start_t=ws, end_t=we, reason="head_on缺少node_index，降级等待"
+            )
+
+        return self.generate_local_reroute_plan(
+            s=low_agv, st_low=st_low, priority="low",
+            reason="head_on：低优先级局部避让后回原路径",
+            high_agv=high_agv, conflict=c,
+            require_high_pass_yield_before_resume=True,
+            strict_action_node_pass=False
+        )
+
+    def handle_cross_conflict(
+            self,
+            conflict: ConflictDetail,
+            low_id: int,
+            high_id: int,
+            low_at: AGVStateAtTime,
+            high_at: AGVStateAtTime,
+            original_states: Dict[int, AGVState]
+    ) -> ReplanResult:
+        """
+        节点交叉冲突处理（修正版）：
+        规则调整为：
+        1) 只要 action_node == 冲突节点 => 优先执行局部避让（不区分low当前在node还是edge）
+        2) 否则执行等待策略
+        """
+        action_node = self.get_action_node(low_at)
+        if action_node is None:
+            return self._mk_result(
+                agv_id=low_id,
+                priority="low",
+                strategy="wait",
+                status="failed",
+                feasible=False,
+                requested_strategy="wait",
+                new_path=original_states[low_id].path[:],
+                reason="cross: 无法确定action_node，等待策略失败"
+            )
+
+        # 冲突节点（来自检测模块）
+        conflict_node = conflict.time_info.get("node_index", None)
+        try:
+            conflict_node = int(conflict_node) if conflict_node is not None else None
+        except Exception:
+            conflict_node = None
+
+        # 端点交叉仍可能包含连续反向重合段。动作点位于该段内时，
+        # 普通等待无法释放通道，复用现有局部避让及rollback链路；
+        # 动作点位于该段外时继续沿用交叉冲突等待语义。
+        low_state = original_states[low_id]
+        high_state = original_states[high_id]
+        overlap_nodes = self._opposite_overlap_segment_nodes(
+            low_path=low_state.path,
+            high_path=high_state.path,
+            low_ref_idx=self._extract_conflict_path_index(conflict, low_id),
+            high_ref_idx=self._extract_conflict_path_index(conflict, high_id),
+            action_node=action_node
+        )
+        if len(overlap_nodes) >= 3 and int(action_node) in overlap_nodes:
+            timeline = self.timeline_engine.timelines.get(low_id)
+            if (timeline is not None
+                    and low_id in self.timeline_engine.rms_replan_start_indices
+                    and self._can_actively_yield(low_id)):
+                boundary = int(self.timeline_engine.rms_replan_start_indices.get(low_id, 0))
+                conflict_index = self._extract_conflict_path_index(conflict, low_id)
+                action_index = low_at.path_index + int(low_at.current_position_type == "edge")
+                if (0 <= boundary < len(timeline.path) and boundary <= action_index
+                        and conflict_index is not None and boundary < conflict_index):
+                    wait_node = timeline.path[boundary]
+                    others = [t for aid, t in self.timeline_engine.timelines.items() if aid != low_id]
+                    if (wait_node not in overlap_nodes
+                            and all(wait_node not in t.path for t in others)
+                            and all(not t.path or t.path[-1] not in timeline.path[boundary + 1:]
+                                    for t in others)):
+                        start = float(timeline.leave_times[boundary])
+                        _, end = self.timeline_engine.wait_window_by_conflict_info(
+                            conflict.time_info, high_id, 0.0, self.safety_interval)
+                        if start <= self._conflict_start_time(conflict) + 1e-6 and end > start + 1e-6:
+                            return self.generate_wait_plan(
+                                low_state, "low", wait_node, start, end,
+                                reason="cross: wait at adjustable boundary before reverse overlap",
+                                action_occurrence=self._occurrence_at_index(timeline.path, boundary))
+            return self.generate_local_reroute_plan(
+                s=low_state,
+                st_low=low_at,
+                priority="low",
+                reason="cross: action_node位于反向重合段内，执行局部避让",
+                high_agv=high_state,
+                conflict=conflict,
+                require_high_pass_yield_before_resume=True,
+                strict_action_node_pass=False
+            )
+
+        # ===== 关键改动：先判“动作点是否冲突节点”，命中则优先避让 =====
+        if conflict_node is not None and int(action_node) == conflict_node:
+            rr = self.generate_local_reroute_plan(
+                s=original_states[low_id],
+                st_low=low_at,
+                priority="low",
+                reason="cross: action_node即冲突节点，执行局部避让",
+                high_agv=original_states[high_id],
+                conflict=conflict,
+                require_high_pass_yield_before_resume=True,
+                strict_action_node_pass=False
+            )
+
+            # 避让失败后 generate_local_reroute_plan 已尝试后退避让。
+            # 后退仍失败时不能降级等待，否则后退策略失去意义；直接返回 failed。
+            return rr
+
+        # ===== 其余情况：等待 =====
+        low_ready = self.timeline_engine.low_ready_time_from_state(low_at)
+        ws, we = self.timeline_engine.wait_window_by_conflict_info(
+            conflict_time_info=conflict.time_info,
+            high_agv_id=high_id,
+            low_ready_time=low_ready,
+            safety_interval=self.safety_interval
+        )
+        return self.generate_wait_plan(
+            s=original_states[low_id],
+            priority="low",
+            action_node=action_node,
+            start_t=ws,
+            end_t=we,
+            reason="cross: action_node非冲突节点，到action_node后等待",
+            action_occurrence=self._action_occurrence(low_at)
+        )
+    #禁区
+    def handle_forbidden_zone_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState]) -> ReplanResult:
+        """
+        禁区=空间硬约束：
+        - 必须绕行，不允许wait解
+        - 无解返回failed
+        """
+        agv_id = int(conflict.agv_ids[0])
+        s = states[agv_id]
+        path = s.path[:]
+
+        edge_info = conflict.time_info.get("forbidden_edge")
+        edge_path_index = conflict.time_info.get("edge_path_index")
+        if isinstance(edge_info, (list, tuple)) and len(edge_info) == 2:
+            try:
+                edge_path_index = int(edge_path_index)
+                start_anchor, end_anchor = int(edge_info[0]), int(edge_info[1])
+            except (TypeError, ValueError):
+                edge_path_index = -1
+                start_anchor = end_anchor = -1
+            if (
+                edge_path_index < 0
+                or edge_path_index + 1 >= len(path)
+                or int(path[edge_path_index]) != start_anchor
+                or int(path[edge_path_index + 1]) != end_anchor
+            ):
+                return self._mk_result(
+                    agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                    feasible=False, requested_strategy="reroute", new_path=path,
+                    reason="forbidden edge: 路径occurrence与禁用边不匹配"
+                )
+            try:
+                detour = self._reroute_between_anchors_avoid_forbidden(
+                    start_anchor, end_anchor, set()
+                )
+            except Exception as e:
+                return self._mk_result(
+                    agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                    feasible=False, requested_strategy="reroute", new_path=path,
+                    reason=f"forbidden edge: 绕行失败({e})"
+                )
+            if not detour or len(detour) < 2 or any(
+                int(detour[i]) == start_anchor and int(detour[i + 1]) == end_anchor
+                for i in range(len(detour) - 1)
+            ):
+                return self._mk_result(
+                    agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                    feasible=False, requested_strategy="reroute", new_path=path,
+                    reason="forbidden edge: 无可行绕行路径"
+                )
+            new_path = path[:edge_path_index] + list(detour) + path[edge_path_index + 2:]
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="success",
+                feasible=True, requested_strategy="reroute", wait_time=0.0,
+                new_path=new_path, action_node=start_anchor, wait_node=None,
+                yield_node=None, resume_node=end_anchor, resume_action_time=None,
+                reason=f"forbidden edge: 绕行有向边{start_anchor}->{end_anchor}"
+            )
+
+        node_index = conflict.time_info.get("node_index", None)
+        if node_index is None:
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason="forbidden: 缺少node_index"
+            )
+
+        node_index = int(node_index)
+        if node_index not in path:
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason="forbidden: 命中节点不在路径中"
+            )
+
+        # 禁区冲突检测已给出具体路径段，优先使用该索引；
+        # 不能用path.index(node_index)，否则重复节点时会误取第一次出现。
+        seg_info = conflict.time_info.get("forbidden_segment", None) if isinstance(conflict.time_info, dict) else None
+        if isinstance(seg_info, (list, tuple)) and len(seg_info) >= 1:
+            hit_idx = int(seg_info[0])
+        else:
+            candidates = [i for i, n in enumerate(path) if int(n) == int(node_index)]
+            if len(candidates) != 1:
+                return self._mk_result(
+                    agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                    feasible=False, requested_strategy="reroute",
+                    new_path=path, reason="forbidden: 命中节点重复出现且缺少forbidden_segment，拒绝使用path.index兜底"
+                )
+            hit_idx = candidates[0]
+        zone_id = int(self.node_to_forbidden_zone.get(node_index, 0))
+        if zone_id <= 0:
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason="forbidden: 命中节点无禁区ID映射"
+            )
+
+        seg_s, seg_e = self._find_forbidden_segment(path, hit_idx, zone_id)
+
+        if seg_s - 1 < 0 or seg_e + 1 >= len(path):
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason="forbidden: 禁区段位于路径边界，缺少锚点"
+            )
+
+        start_anchor = int(path[seg_s - 1])
+        end_anchor = int(path[seg_e + 1])
+
+        avoid_nodes = set(self.forbidden_zone_to_nodes.get(zone_id, []))
+        try:
+            detour = self._reroute_between_anchors_avoid_forbidden(start_anchor, end_anchor, avoid_nodes)
+        except Exception as e:
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason=f"forbidden: 绕行失败({e})"
+            )
+
+        if not detour or len(detour) < 2:
+            return self._mk_result(
+                agv_id=agv_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute",
+                new_path=path, reason="forbidden: 无可行绕行路径"
+            )
+
+        new_path = self._compact(path[:seg_s] + detour + path[seg_e + 2:])
+
+        return self._mk_result(
+            agv_id=agv_id, priority="low", strategy="reroute", status="success",
+            feasible=True, requested_strategy="reroute",
+            wait_time=0.0, new_path=new_path,
+            action_node=start_anchor, wait_node=None, yield_node=None,
+            resume_node=end_anchor, resume_action_time=None,
+            reason=f"forbidden: 绕行禁区{zone_id}"
+        )
+
+   #管控
+
+    def handle_region_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState], fixed_high_id=None) -> List[ReplanResult]:
+        """先预占区域者优先；等待必须推迟区域预占，且不能改变已下发部分。"""
+        if len(conflict.agv_ids) < 2:
+            return []
+
+        a1, a2 = map(int, conflict.agv_ids[:2])
+        ti = conflict.time_info
+        region_id = int(ti["region_id"])
+        windows = {
+            int(ti["agv1_id"]): ti["agv1_window"],
+            int(ti["agv2_id"]): ti["agv2_window"],
+        }
+        boundaries, can_delay = {}, {}
+        for agv in (a1, a2):
+            tl = self.timeline_engine.timelines[agv]
+            boundary = int(self.timeline_engine.rms_replan_start_indices.get(agv, 0))
+            boundaries[agv] = boundary
+            # 尚未释放的已下发区域占用不能通过等待推迟。
+            issued_region = any(
+                self.node_to_control_region.get(node, 0) == region_id
+                and tl.unlock_times[i] > tl.start_time
+                for i, node in enumerate(tl.path[:boundary + 1])
+            )
+            can_delay[agv] = self._can_actively_yield(agv) and not issued_region
+
+        if fixed_high_id is None:
+            high_id, low_id = sorted((a1, a2), key=lambda agv: (float(windows[agv][0]), agv))
+            if not can_delay[low_id] and can_delay[high_id]:
+                high_id, low_id = low_id, high_id
+        else:
+            high_id = int(fixed_high_id)
+            low_id = a2 if high_id == a1 else a1
+
+        if not can_delay[low_id]:
+            return [self._mk_result(
+                agv_id=low_id, priority="low", strategy="wait", status="failed",
+                feasible=False, requested_strategy="wait", new_path=states[low_id].path[:],
+                reason="region: 区域占用无法在不改变已下发部分或固定车辆的前提下推迟"
+            )]
+
+        tl = self.timeline_engine.timelines[low_id]
+        boundary = boundaries[low_id]
+        first_entry = next((i for i in range(boundary, len(tl.path))
+                            if self.node_to_control_region.get(tl.path[i], 0) == region_id), None)
+        wait_index = boundary
+        if first_entry is not None:
+            last_safe = first_entry - self.timeline_engine.occupy_ahead - 1
+            wait_index = next((i for i in range(last_safe, boundary - 1, -1)
+                               if self.node_to_control_region.get(tl.path[i], 0) == 0), boundary)
+        # 用预占窗口开始时间计算延后量，而不是用到达动作点的时间。
+        duration = max(0.0, float(windows[high_id][1]) + self.safety_interval
+                       - float(windows[low_id][0]))
+        ws = float(tl.leave_times[wait_index])
+        low_res = self.generate_wait_plan(
+            s=states[low_id], priority="low", action_node=tl.path[wait_index],
+            start_t=ws, end_t=ws + duration,
+            reason="region: 在区域外等待，推迟区域预占至先预占车辆释放后",
+            action_occurrence=self._occurrence_at_index(tl.path, wait_index)
+        )
+        if fixed_high_id is not None:
+            return [low_res]
+        high_res = self._mk_result(
+            agv_id=high_id, priority="high", strategy="keep", status="success",
+            feasible=True, requested_strategy="keep", new_path=states[high_id].path[:],
+            reason="region: 先预占或不可调整车辆保持原路径"
+        )
+        return [high_res, low_res]
+
+    def handle_same_direction_conflict(
+            self,
+            conflict: ConflictDetail,
+            low_id: int,
+            high_id: int,
+            low_at: AGVStateAtTime,
+            original_states: Dict[int, AGVState]
+    ) -> ReplanResult:
+        action_node = self.get_action_node(low_at)
+        if action_node is None:
+            return self._mk_result(
+                agv_id=low_id, priority="low", strategy="wait",
+                new_path=original_states[low_id].path[:],
+                reason="same_direction: 无法确定action_node，降级等待"
+            )
+
+        low_ready = self.timeline_engine.low_ready_time_from_state(low_at)
+        ws, we = self.timeline_engine.wait_window_by_conflict_info(
+            conflict_time_info=conflict.time_info,
+            high_agv_id=high_id,
+            low_ready_time=low_ready,
+            safety_interval=self.safety_interval
+        )
+        return self.generate_wait_plan(
+            s=original_states[low_id], priority="low", action_node=action_node,
+            start_t=ws, end_t=we, reason="same_direction: 仅边占用约束，等待后继续原路径",
+            action_occurrence=self._action_occurrence(low_at)
+        )
+
+    def _parse_edge_conflict_time_info(self, conflict: ConflictDetail):
+        ti = conflict.time_info if conflict and conflict.time_info else {}
+        return (
+            bool(ti.get("same_direction", True)),
+            int(ti.get("agv1_id")),
+            int(ti.get("agv2_id")),
+            ti.get("agv1_window", [0.0, 0.0]),
+            ti.get("agv2_window", [0.0, 0.0]),
+            str(ti.get("edge_id", "")).strip()
+        )
+
+    def _extract_agv_directed_edge_from_expr(self, edge_expr: str, agv_is_first: bool):
+        s = edge_expr.replace(" ", "")
+        if "vs" in s:
+            left, right = s.split("vs", 1)
+            part = left if agv_is_first else right
+        else:
+            part = s
+        if "-" not in part:
+            return None
+        try:
+            return tuple(map(int, part.split("-")))
+        except Exception:
+            return None
+
+    def _wait_plan_by_entry(self, low_state: AGVState, low_entry_node: int, low_enter_time: float,
+                            high_exit_time: float, reason: str) -> ReplanResult:
+        ws = float(low_enter_time)
+        we = max(ws, float(high_exit_time) + float(self.safety_interval))
+        return self.generate_wait_plan(
+            s=low_state, priority="low", action_node=int(low_entry_node),
+            start_t=ws, end_t=we, reason=reason
+        )
+
+    def _opposite_edge_entry_state(self, conflict: ConflictDetail, agv_id: int) -> Optional[AGVStateAtTime]:
+        """Return the adjustable entry occurrence, never rewind an entered edge."""
+        ti = conflict.time_info
+        try:
+            first = int(ti['agv1_id']) == int(agv_id)
+            if not first and int(ti['agv2_id']) != int(agv_id):
+                return None
+            key = 'agv1' if first else 'agv2'
+            index = int(ti[key + '_edge_index'])
+            tl = self.timeline_engine.timelines[int(agv_id)]
+            edge = self._extract_agv_directed_edge_from_expr(str(ti['edge_id']), first)
+            if index < 0 or index + 1 >= len(tl.path) or tuple(tl.path[index:index + 2]) != edge:
+                return None
+            enter = float(ti[key + '_window'][0])
+            conflict_time = float(ti['conflict_start'])
+            if not (np.isfinite(enter) and np.isfinite(conflict_time)):
+                return None
+            if conflict_time > enter + 1e-6 or abs(enter - tl.leave_times[index]) > 1e-6:
+                return None
+            profile = self.timeline_engine.rms_execution_profiles.get(int(agv_id), {})
+            boundary = max(int(profile.get('boundary', 0)),
+                           int(self.timeline_engine.rms_replan_start_indices.get(int(agv_id), 0)))
+            if index < boundary:
+                return None
+            ready = float(tl.arrival_times[index]) + float(profile.get('fixed_waits', {}).get(index, 0.))
+            if enter < ready - 1e-6:
+                return None
+            return AGVStateAtTime(
+                agv_id=int(agv_id), current_position_type='node', current_node=tl.path[index],
+                current_edge=None, edge_progress=None, path_index=index,
+                path=list(tl.path), speed=tl.speed)
+        except (KeyError, TypeError, ValueError, IndexError):
+            return None
+
+    def _reroute_plan_for_opposite_edge(self, conflict: ConflictDetail, low_id: int, high_id: int,
+                                        states: Dict[int, AGVState], low_entry_node: int,
+                                        low_enter_time: float, high_exit_time: float) -> ReplanResult:
+        st_low_entry = self._opposite_edge_entry_state(conflict, low_id)
+        if st_low_entry is None:
+            return self._mk_result(
+                agv_id=low_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute", new_path=states[low_id].path[:],
+                reason="edge_opposite: entry is already traversed, dispatched, or cannot be identified")
+
+
+        res = self.generate_local_reroute_plan(
+            s=states[low_id], st_low=st_low_entry, priority="low",
+            reason="edge_opposite: 对向边冲突，低优先级局部避让",
+            high_agv=states[high_id], conflict=conflict,
+            require_high_pass_yield_before_resume=False
+        )
+
+        if getattr(res, "requested_strategy", "") == "rollback":
+            return res
+
+        if (res.status == "failed") or (not res.new_path) or (res.yield_node is None):
+            res.status = "failed"
+            res.feasible = False
+            if not res.reason:
+                res.reason = "edge_opposite: avoidance/rollback failed; no wait fallback"
+            return res
+
+        ws = float(low_enter_time) + self.timeline_engine.move_time(low_entry_node, res.yield_node, states[low_id].speed)
+        if not np.isfinite(ws):
+            ws = float(low_enter_time)
+        we = max(ws, float(high_exit_time) + float(self.safety_interval))
+
+        res.wait_start_time = ws
+        res.wait_end_time = we
+        res.wait_time = max(0.0, we - ws)
+        res.yield_wait_time = res.wait_time
+        res.yield_total_extra_time = float(res.yield_maneuver_time) + float(res.yield_wait_time)
+        res.status = "success"
+        res.feasible = True
+        res.requested_strategy = "reroute"
+        return res
+
+    def handle_edge_occupy_conflict(self, conflict: ConflictDetail, high_id: int, low_id: int,
+                                    states: Dict[int, AGVState]) -> ReplanResult:
+        same_dir, a1, a2, w1, w2, edge_expr = self._parse_edge_conflict_time_info(conflict)
+
+        if low_id == a1:
+            low_w, high_w, low_is_first = w1, w2, True
+        elif low_id == a2:
+            low_w, high_w, low_is_first = w2, w1, False
+        else:
+            low_w, high_w, low_is_first = w1, w2, True
+
+        low_enter, high_exit = float(low_w[0]), float(high_w[1])
+        low_edge = self._extract_agv_directed_edge_from_expr(edge_expr, agv_is_first=low_is_first)
+
+        if not same_dir and self._opposite_edge_entry_state(conflict, low_id) is None:
+            return self._mk_result(
+                agv_id=low_id, priority="low", strategy="reroute", status="failed",
+                feasible=False, requested_strategy="reroute", new_path=states[low_id].path[:],
+                reason="edge_opposite: no adjustable entry for the selected yielding AGV")
+
+        if low_edge is None:
+            low_at = self.timeline_engine.locate_agv_at_time(low_id, float(conflict.time_info.get("conflict_start", 0.0)))
+            action_node = self.get_action_node(low_at) if low_at else states[low_id].path[0]
+            res = self.generate_wait_plan(
+                s=states[low_id], priority="low", action_node=action_node,
+                start_t=low_enter, end_t=max(low_enter, high_exit + self.safety_interval),
+                reason="edge_conflict: edge_id解析失败，降级等待"
+            )
+            res.status = "success"
+            res.feasible = True
+            res.requested_strategy = "wait"
+            return res
+
+        low_entry_node, _ = low_edge
+
+        if same_dir:
+            return self._wait_plan_by_entry(
+                low_state=states[low_id], low_entry_node=low_entry_node,
+                low_enter_time=low_enter, high_exit_time=high_exit,
+                reason="edge_same_direction: 单车入边，低优先级入边前等待"
+            )
+
+        return self._reroute_plan_for_opposite_edge(
+            conflict=conflict, low_id=low_id, high_id=high_id, states=states,
+            low_entry_node=low_entry_node, low_enter_time=low_enter, high_exit_time=high_exit
+        )
+
+    def _forward_yield_before_rollback(
+            self, conflict: ConflictDetail, states: Dict[int, AGVState],
+            high_id: int, low_id: int, low_at: AGVStateAtTime
+    ) -> Optional[List[ReplanResult]]:
+        """Try a later action point on the low AGV's original path."""
+        if (conflict.type not in (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING)
+                or len(states) != 2 or len(self.timeline_engine.timelines) != 2
+                or not self._can_actively_yield(high_id) or not self._can_actively_yield(low_id)):
+            return None
+        high, low = states[high_id], states[low_id]
+        high_path, low_path = list(high.path), list(low.path)
+        if (len(high_path) < 3 or len(low_path) < 3
+                or low_path != list(low.original_path or [])
+                or int(self.node_to_control_region.get(high_path[0], 0)) <= 0):
+            return None
+        region = int(self.node_to_control_region[high_path[0]])
+        wait_idx = next((i for i in range(1, len(high_path) - 1)
+                         if int(self.node_to_control_region.get(high_path[i - 1], 0)) == region
+                         and int(self.node_to_control_region.get(high_path[i], 0)) == 0), None)
+        if wait_idx is None or wait_idx < self.timeline_engine.rms_replan_start_indices.get(high_id, 0):
+            return None
+        wait_node = int(high_path[wait_idx])
+        current_node = self.get_action_node(low_at)
+        if current_node is None or current_node not in high_path:
+            return None
+        current_idx = self._path_index_for_state_action(low_path, low_at, int(current_node))
+        if current_idx is None or current_idx < self.timeline_engine.rms_replan_start_indices.get(low_id, 0):
+            return None
+        if int(high_path[-1]) in low_path[current_idx + 1:]:
+            return None
+        # Keep a valid local maneuver. Returning to the other AGV's destination
+        # is not valid, even if a neighboring yield node is available.
+        if int(current_node) != int(high_path[-1]):
+            local_yield, _ = self.find_local_yield_neighbor(
+                int(current_node), high_path, low_at, conflict=conflict,
+                high_agv_id=high_id, low_agv_id=low_id,
+                low_original_path=low.original_path)
+            if local_yield is not None:
+                return None
+
+        high_tl = self.timeline_engine.timelines[high_id]
+        low_tl = self.timeline_engine.timelines[low_id]
+        stop_idx = next((i for i in range(current_idx + 1, len(low_path))
+                         if int(low_path[i]) == wait_node), len(low_path))
+        for action_idx in range(current_idx + 1, stop_idx):
+            action_node = int(low_path[action_idx])
+            if (action_node not in high_path[wait_idx + 1:]
+                    or int(self.node_to_control_region.get(action_node, 0)) != 0
+                    or action_node in self.forbidden_nodes
+                    or any(int(self.node_to_control_region.get(int(node), 0)) != 0
+                           for node in low_path[current_idx:action_idx + 1])):
+                continue
+            action_at = AGVStateAtTime(
+                agv_id=low_id, current_position_type="node", current_node=action_node,
+                current_edge=None, edge_progress=None, path_index=action_idx,
+                path=low_path, speed=low.speed)
+            yield_node, _ = self.find_local_yield_neighbor(
+                action_node, high_path, action_at, conflict=conflict,
+                high_agv_id=high_id, low_agv_id=low_id,
+                low_original_path=low.original_path)
+            if (yield_node is None or int(yield_node) in high_path
+                    or int(yield_node) in low_path
+                    or int(self.node_to_control_region.get(int(yield_node), 0)) != 0
+                    or wait_node in low_path[current_idx:action_idx + 1]):
+                continue
+            go = self.timeline_engine.move_time(action_node, int(yield_node), low.speed)
+            back = self.timeline_engine.move_time(int(yield_node), action_node, low.speed)
+            if not np.isfinite(go) or not np.isfinite(back):
+                continue
+            action_time = float(low_tl.leave_times[action_idx])
+            yield_arrival = action_time + float(go)
+            high_wait_start = float(high_tl.leave_times[wait_idx])
+            high_wait_end = max(high_wait_start, yield_arrival + self.safety_interval)
+            high_goal_arrival = high_wait_end + max(
+                0.0, float(high_tl.arrival_times[-1] - high_tl.leave_times[wait_idx]))
+            low_wait_end = max(yield_arrival, high_goal_arrival + self.safety_interval)
+            free, _ = self._node_reservation_free_for_yield(
+                int(yield_node), yield_arrival, low_wait_end, low_id)
+            if not free:
+                continue
+            new_path = (low_path[:action_idx + 1] + [int(yield_node), action_node]
+                        + low_path[action_idx + 1:])
+            high_result = self.generate_wait_plan(
+                high, "high", wait_node, high_wait_start, high_wait_end,
+                "forward yield: wait for low AGV to reach avoidance node",
+                action_occurrence=self._occurrence_at_index(high_path, wait_idx))
+            low_result = self._mk_result(
+                agv_id=low_id, priority="low", strategy="reroute", status="success",
+                feasible=True, requested_strategy="reroute",
+                wait_time=low_wait_end - yield_arrival, new_path=new_path,
+                action_node=action_node,
+                action_occurrence=self._occurrence_at_index(new_path, action_idx),
+                wait_node=int(yield_node), yield_node=int(yield_node),
+                yield_occurrence=self._occurrence_at_index(new_path, action_idx + 1),
+                wait_start_time=yield_arrival, wait_end_time=low_wait_end,
+                yield_maneuver_time=float(go + back),
+                yield_wait_time=low_wait_end - yield_arrival,
+                yield_total_extra_time=float(go + back) + low_wait_end - yield_arrival,
+                resume_node=action_node,
+                resume_occurrence=self._occurrence_at_index(new_path, action_idx + 2),
+                resume_action_time=low_wait_end + float(back),
+                reason="forward yield: advance on original path before local avoidance")
+            low_result.effective_time = action_time
+            return [high_result, low_result]
+        return None
+
+    def _handle_conflict_normal(self, conflict: ConflictDetail, states: Dict[int, AGVState], fixed_high_id=None) -> List[ReplanResult]:
+        def _tag_source(rs: List[ReplanResult]) -> List[ReplanResult]:
+            cid = str(getattr(conflict, "conflict_id", "") or "")
+            c_agvs = list(getattr(conflict, "agv_ids", []) or [])
+
+            t0 = None
+            try:
+                t0 = conflict.time_info.get("conflict_start", None) if conflict.time_info else None
+                if t0 is not None:
+                    t0 = float(t0)
+            except Exception:
+                t0 = None
+
+            for rr in rs or []:
+                rr.source_conflict_id = cid
+                rr.source_conflict_agv_ids = [int(x) for x in c_agvs]
+                rr.conflict_start = t0  # 新增这一句
+
+            return rs
+
+        # 1) 禁区：空间硬约束，单AGV处理
+        if conflict.type == ConflictType.FORBIDDEN_ZONE:
+            res = self.handle_forbidden_zone_conflict(conflict, states)
+            out = [res] if res is not None else []
+            return _tag_source(out)
+
+        # 2) 管控区域：专用规则
+        if conflict.type == ConflictType.REGION:
+            out = self.handle_region_conflict(conflict, states, fixed_high_id=fixed_high_id)
+            return _tag_source(out)
+
+        # A later action occurrence cannot change an issued earlier occurrence.
+        if fixed_high_id is None and conflict.time_info.get("node_index") is not None:
+            issued_ids = []
+            for agv_id in conflict.agv_ids:
+                path_index = self._extract_conflict_path_index(conflict, agv_id)
+                boundary = self.timeline_engine.rms_replan_start_indices.get(int(agv_id), 0)
+                if agv_id in states and path_index is not None and path_index < boundary:
+                    issued_ids.append(int(agv_id))
+            if len(issued_ids) == 1:
+                fixed_high_id = issued_ids[0]
+
+        t_conf = float(conflict.time_info.get("conflict_start", 0.0))
+        if fixed_high_id is None:
+            # 3) 其余冲突先按原优先级计算
+            high_id, low_id, high_at, low_at = self.determine_priority_at_conflict_time(conflict, states)
+
+            # 4) 区域只在同一区域“一车退出、一车进入”时保护出区车。
+            # 电梯约束和正在执行的 rollback 均高于该区域规则。
+            t_conf = float(conflict.time_info.get("conflict_start", 0.0))
+            a1_id, a2_id = int(conflict.agv_ids[0]), int(conflict.agv_ids[1])
+            a1_at = self.timeline_engine.locate_agv_at_time(a1_id, t_conf)
+            a2_at = self.timeline_engine.locate_agv_at_time(a2_id, t_conf)
+            elevator_locked = self._elevator_priority_override(a1_id, a2_id, a1_at, a2_at) is not None
+            rollback_locked = self._rollback_priority_override(t_conf, a1_id, a2_id, a1_at, a2_at) is not None
+            region_reversed = False
+            if not elevator_locked and not rollback_locked:
+                region_priority = self._region_exit_priority_ids(
+                    conflict, a1_at, a2_at,
+                    normal_high_id=high_id,
+                    normal_low_id=low_id
+                )
+                if region_priority is None:
+                    region_priority = self._region_exit_priority_ids(
+                        conflict, a1_at, a2_at,
+                        normal_high_id=low_id,
+                        normal_low_id=high_id
+                    )
+                if region_priority is not None:
+                    state_by_id = {a1_id: a1_at, a2_id: a2_at}
+                    high_id, low_id = region_priority
+                    high_at, low_at = state_by_id[high_id], state_by_id[low_id]
+                    region_reversed = True
+            high_id, low_id, high_at, low_at = self._apply_active_yield_constraint(
+                high_id, low_id, high_at, low_at
+            )
+        else:
+            high_id = fixed_high_id
+            low_id = next(int(a) for a in conflict.agv_ids if int(a) != high_id)
+            high_at = self.timeline_engine.locate_agv_at_time(high_id, t_conf)
+            low_at = self.timeline_engine.locate_agv_at_time(low_id, t_conf)
+        low_at = self._normalize_predictive_action_state(low_at, t_conf)
+
+        if fixed_high_id is None and region_reversed:
+            forward_yield = self._forward_yield_before_rollback(
+                conflict, states, high_id, low_id, low_at)
+            if forward_yield is not None:
+                return _tag_source(forward_yield)
+
+        if conflict.type == ConflictType.NODE_CROSSING:
+            conflict_node = conflict.time_info.get("node_index")
+            high_action_at = self._normalize_predictive_action_state(high_at, t_conf)
+            high_action_node = self.get_action_node(high_action_at)
+            can_reverse = (fixed_high_id is None
+                           and not elevator_locked and not rollback_locked and not region_reversed
+                           and self._can_actively_yield(high_id)
+                           and conflict_node is not None and high_action_node is not None
+                           and high_action_node != int(conflict_node))
+            if (conflict_node is not None
+                    and self.get_action_node(low_at) == int(conflict_node)
+                    and (fixed_high_id is not None or can_reverse)):
+                # A wait at the adjustable boundary changes only the yielding AGV.
+                timeline = self.timeline_engine.timelines[low_id]
+                boundary = self.timeline_engine.rms_replan_start_indices.get(low_id, 0)
+                action_index = low_at.path_index + int(low_at.current_position_type == "edge")
+                wait_node = timeline.path[boundary]
+                if (boundary < action_index and self._can_actively_yield(low_id)
+                        and wait_node not in self.timeline_engine.timelines[high_id].path):
+                    start = float(timeline.leave_times[boundary])
+                    _, end = self.timeline_engine.wait_window_by_conflict_info(
+                        conflict.time_info, high_id, 0.0, self.safety_interval)
+                    if start <= t_conf + 1e-6 and end > start + 1e-6:
+                        wait = self.generate_wait_plan(
+                            states[low_id], "low", wait_node, start, end,
+                            "cross: wait at adjustable boundary",
+                            action_occurrence=self._occurrence_at_index(timeline.path, boundary))
+                        if fixed_high_id is not None:
+                            return _tag_source([wait])
+                        keep = self._mk_result(
+                            agv_id=high_id, priority="high", strategy="keep", status="success",
+                            new_path=states[high_id].path[:], action_node=high_action_node,
+                            reason="高优先级保持原路径")
+                        return _tag_source([keep, wait])
+                if can_reverse:
+                    high_id, low_id = low_id, high_id
+                    high_at, low_at = low_at, high_action_at
+
+        # A yielding maneuver cannot return to another AGV's final destination.
+        # Let the adjustable destination-bound AGV yield before it occupies it.
+        if (fixed_high_id is None
+                and conflict.type in (ConflictType.NODE_CROSSING, ConflictType.NODE_OPPOSITE)
+                and not elevator_locked and not rollback_locked and not region_reversed
+                and self._can_actively_yield(high_id)
+                and self.get_action_node(low_at) == states[high_id].path[-1]):
+            high_id, low_id = low_id, high_id
+            high_at, low_at = low_at, self._normalize_predictive_action_state(high_at, t_conf)
+
+        high_res = None
+        if fixed_high_id is None:
+            high_res = self._mk_result(
+                agv_id=high_id,
+                priority="high",
+                strategy="keep",
+                status="success",
+                feasible=True,
+                requested_strategy="keep",
+                new_path=states[high_id].path[:],
+                action_node=self.get_action_node(high_at),
+                resume_node=self.get_action_node(high_at),
+                reason="高优先级保持原路径"
+            )
+
+        if conflict.type == ConflictType.NODE_OPPOSITE:
+            low_res = self.handle_head_on_conflict(
+                c=conflict, high_agv=states[high_id], low_agv=states[low_id], st_high=high_at, st_low=low_at
+            )
+        elif conflict.type == ConflictType.NODE_CROSSING:
+            low_res = self.handle_cross_conflict(
+                conflict=conflict, low_id=low_id, high_id=high_id,
+                low_at=low_at, high_at=high_at, original_states=states
+            )
+        elif conflict.type == ConflictType.NODE_SAME_DIRECTION:
+            high_res = None
+            if fixed_high_id is None:
+                high_res = self._mk_result(
+                    agv_id=high_id,
+                    priority="high",
+                    strategy="keep",
+                    status="success",
+                    feasible=True,
+                    requested_strategy="keep",
+                    new_path=states[high_id].path[:],
+                    action_node=self.get_action_node(high_at),
+                    resume_node=self.get_action_node(high_at),
+                    reason="same_direction: 前车优先保持"
+                )
+
+            low_res = self.handle_same_direction_conflict(
+                conflict=conflict, low_id=low_id, high_id=high_id,
+                low_at=low_at, original_states=states
+            )
+
+            out = ([high_res] if high_res is not None else []) + [low_res]
+            return _tag_source(out)
+
+        elif conflict.type == ConflictType.EDGE_OCCUPY:
+            high_res = None
+            if fixed_high_id is None:
+                high_res = self._mk_result(
+                    agv_id=high_id,
+                    priority="high",
+                    strategy="keep",
+                    status="success",
+                    feasible=True,
+                    requested_strategy="keep",
+                    new_path=states[high_id].path[:],
+                    action_node=self.get_action_node(high_at),
+                    resume_node=self.get_action_node(high_at),
+                    reason="edge_occupy: 先进边车辆优先保持"
+                )
+
+            low_res = self.handle_edge_occupy_conflict(
+                conflict=conflict, high_id=high_id, low_id=low_id, states=states
+            )
+        else:
+            action_node = self.get_action_node(low_at)
+            ws, we = self._wait_window_from_conflict(conflict, high_id, low_at)
+            low_res = self.generate_wait_plan(
+                s=states[low_id],
+                priority="low",
+                action_node=action_node if action_node is not None else 0,
+                start_t=ws,
+                end_t=we,
+                reason="未知冲突类型，降级等待"
+            )
+            low_res.status = "success"
+            low_res.feasible = True
+            low_res.requested_strategy = "wait"
+
+        out = ([high_res] if high_res is not None else []) + [low_res]
+        return _tag_source(out)
+
+    def handle_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState]) -> List[ReplanResult]:
+        """Run normal rules first; only confirmed local oscillations use the escape rule."""
+        if conflict.type == ConflictType.NODE_TERMINAL_OCCUPANCY:
+            from optical.terminal_occupancy import handle_terminal_wait
+            return handle_terminal_wait(self, conflict, states)
+        if conflict.description == "IDLE_RESOURCE":
+            aid = int(conflict.agv_ids[0])
+            timeline = self.timeline_engine.timelines[aid]
+            boundary = int(self.timeline_engine.rms_replan_start_indices.get(aid, 0))
+            first = int(conflict.time_info['first_path_index'])
+            nodes = set(conflict.time_info['resource_nodes'])
+            last_safe = first - self.timeline_engine.occupy_ahead - 1
+            wait_index = next((i for i in range(last_safe, boundary - 1, -1)
+                               if timeline.path[i] not in nodes), boundary)
+            if timeline.path[wait_index] in nodes:
+                raise RuntimeError('occupied resource has no safe adjustable waiting point')
+            duration = (float(conflict.time_info['resource_wait_duration'])
+                        if conflict.time_info.get('unknown_release') else
+                        max(0.0, float(conflict.time_info['resource_release'])
+                            + self.safety_interval - float(conflict.time_info['conflict_start'])))
+            start = float(timeline.leave_times[wait_index])
+            result = self.generate_wait_plan(
+                states[aid], 'low', timeline.path[wait_index], start, start + duration,
+                'idle occupied resource: temporary wait chosen by conflict iteration',
+                action_occurrence=self._occurrence_at_index(timeline.path, wait_index))
+            result.source_conflict_id = conflict.conflict_id
+            result.source_conflict_agv_ids = [aid]
+            result.conflict_start = float(conflict.time_info['conflict_start'])
+            return [result]
+        # Only states are planning variables. Other timeline entries are fixed
+        # reservations and never enter priority selection or strategy generation.
+        fixed_ids = [int(a) for a in conflict.agv_ids if int(a) not in states]
+        if fixed_ids:
+            moving_ids = [int(a) for a in conflict.agv_ids if int(a) in states]
+            if not moving_ids:
+                return []
+            fixed_id, moving_id = fixed_ids[0], moving_ids[0]
+            if not self._can_actively_yield(moving_id):
+                return []
+            fixed = self.timeline_engine.timelines[fixed_id]
+            context = dict(states)
+            context[fixed_id] = AGVState(
+                agv_id=fixed_id, path=list(fixed.path), speed=fixed.speed,
+                original_path=list(fixed.path))
+            results = self._handle_conflict_normal(conflict, context, fixed_high_id=fixed_id)
+            self._record_active_local_yield_order(conflict, results)
+            return results
+        results = self._handle_conflict_normal(conflict, states)
+        # This wait deliberately stays outside the shared route; repeated
+        # conflicts can extend it without forcing the vehicle into a detour.
+        if any(r.reason in (
+                "head_on: wait at adjustable boundary before shared route",
+                "cross: wait at adjustable boundary before reverse overlap",
+                "local avoidance: wait at clear action node",
+                "cross: wait at adjustable boundary",
+        ) for r in results):
+            self._record_active_local_yield_order(conflict, results)
+            return results
+        oscillating = self._record_local_conflict(conflict)
+
+        if (
+                not oscillating
+                or conflict.type not in (
+                    ConflictType.NODE_OPPOSITE,
+                    ConflictType.NODE_CROSSING,
+                )
+        ):
+            self._record_active_local_yield_order(conflict, results)
+            return results
+
+        high_result = next(
+            (r for r in results if str(getattr(r, "priority", "")) == "high"),
+            None
+        )
+        low_result = next(
+            (r for r in results if str(getattr(r, "priority", "")) == "low"),
+            None
+        )
+        if (
+                high_result is None
+                or low_result is None
+                or str(getattr(low_result, "strategy", "")) != "wait"
+        ):
+            self._record_active_local_yield_order(conflict, results)
+            return results
+
+        high_id, low_id = int(high_result.agv_id), int(low_result.agv_id)
+        if high_id not in states or low_id not in states:
+            self._record_active_local_yield_order(conflict, results)
+            return results
+
+        ti = conflict.time_info if isinstance(conflict.time_info, dict) else {}
+        try:
+            conflict_time = float(ti.get("conflict_start", 0.0))
+        except Exception:
+            conflict_time = 0.0
+        low_at = self.timeline_engine.locate_agv_at_time(low_id, conflict_time)
+        low_at = self._normalize_predictive_action_state(low_at, conflict_time)
+        replacement = self.generate_local_reroute_plan(
+            s=states[low_id],
+            st_low=low_at,
+            priority="low",
+            reason="local oscillation: repeated wait upgraded to spatial avoidance",
+            high_agv=states[high_id],
+            conflict=conflict,
+            require_high_pass_yield_before_resume=True,
+            strict_action_node_pass=False,
+        )
+        if (
+                str(getattr(replacement, "status", "")) != "success"
+                or not self._topology_valid_replan_path(replacement, states[low_id].speed)
+        ):
+            self._record_active_local_yield_order(conflict, results)
+            return results
+
+        replacement.source_conflict_id = str(getattr(conflict, "conflict_id", "") or "")
+        replacement.source_conflict_agv_ids = [int(x) for x in conflict.agv_ids]
+        replacement.conflict_start = conflict_time
+        output = [high_result, replacement]
+        self._record_active_local_yield_order(conflict, output)
+        return output
+
+    def replan_all(self, conflicts: List[ConflictDetail], states: Dict[int, AGVState]) -> List[ReplanResult]:
+        """
+        串行版：每轮只处理系统全局最早的一个冲突。
+
+        不再一轮处理多个互不重叠AGV的冲突。
+        """
+        if not conflicts:
+            return []
+
+        def _time_of(c: ConflictDetail) -> float:
+            if c.type == ConflictType.FORBIDDEN_ZONE:
+                return float("-inf")
+            try:
+                t = float(c.time_info.get("conflict_start", 0.0))
+            except Exception:
+                t = 0.0
+            return t if np.isfinite(t) else 0.0
+
+        def _type_rank_same_time(c: ConflictDetail) -> int:
+            if c.type == ConflictType.NODE_TERMINAL_OCCUPANCY:
+                return 0
+            if c.type == ConflictType.REGION:
+                return 0
+            if c.type == ConflictType.NODE_OPPOSITE:
+                return 3
+            if c.type == ConflictType.NODE_CROSSING:
+                return 2
+            if c.type == ConflictType.NODE_SAME_DIRECTION:
+                return 1
+            if c.type == ConflictType.EDGE_OCCUPY:
+                return 4
+            return 9
+
+        def _sort_key(c: ConflictDetail):
+            is_forbidden_group = 0 if c.type == ConflictType.FORBIDDEN_ZONE else 1
+            t = round(_time_of(c), 6)
+            return (is_forbidden_group, t, _type_rank_same_time(c))
+
+        # Reuse the detector's incrementally maintained minimum when available.
+        first_conflict = getattr(conflicts, "earliest_conflict", None)
+        if first_conflict is None:
+            first_conflict = min(conflicts, key=_sort_key)
+
+        results = self.handle_conflict(first_conflict, states)
+        if not results:
+            return []
+
+        for result in results:
+            strategy = str(getattr(result, "strategy", "")).lower()
+            status = str(getattr(result, "status", "")).lower()
+            if status != "success" or strategy not in ("wait", "reroute"):
+                continue
+            agv_id = int(getattr(result, "agv_id"))
+            state = states.get(agv_id)
+            speed = 1.0 if state is None else float(state.speed)
+            if not self._topology_valid_replan_path(result, speed):
+                raise RuntimeError(f"replan generated an invalid topology path for AGV{agv_id}")
+
+        if first_conflict.type == ConflictType.FORBIDDEN_ZONE:
+            failed_results = [
+                r for r in results
+                if str(getattr(r, "status", "")).lower() == "failed"
+                or getattr(r, "feasible", True) is False
+            ]
+            if failed_results:
+                reason = str(getattr(failed_results[0], "reason", "") or "forbidden-zone reroute failed")
+                agv_id = getattr(failed_results[0], "agv_id", None)
+                raise RuntimeError(f"forbidden-zone hard constraint failed for AGV{agv_id}: {reason}")
+
+        actions = [r for r in results if str(getattr(r, "strategy", "")).lower() != "keep"]
+        if actions and all(str(getattr(r, "status", "")).lower() == "failed" for r in actions):
+            raise RuntimeError(actions[0].reason)
+
+        # 同步 states 中的路径，保持原逻辑
+        for r in results:
+            strategy = str(getattr(r, "strategy", "")).lower()
+            status = str(getattr(r, "status", "")).lower()
+
+            if status == "success" and strategy in ("wait", "reroute"):
+                if r.agv_id in states and r.new_path:
+                    states[r.agv_id].path = r.new_path[:]
+
+        return results
