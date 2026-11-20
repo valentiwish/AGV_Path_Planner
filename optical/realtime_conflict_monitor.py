@@ -2418,7 +2418,7 @@ class RealtimeConflictMonitor:
             'controlAreas': stable_records(data['controlAreas']),
             'forbiddenArea': {
                 'forbiddenPoints': tuple(sorted(set(forbidden['forbiddenPoints']))),
-                'forbiddenPaths': stable_records(forbidden['forbiddenPaths']),
+                'forbiddenPaths': stable_records(forbidden.get('forbiddenPaths', [])),
             },
             'robotForElevatorFSMMap': {
                 robot: elevator.get(robot, 0) for robot in sorted(robot_ids)
@@ -2495,8 +2495,8 @@ class RealtimeConflictMonitor:
                 agent['startPoint']: agent['robotName']
                 for agent in payload['data']['agents']
                 if agent['startPoint'] == agent['endPoint']
-                and not payload['data']['runningTaskMap'].get(agent['robotName'])
-                and not payload['data']['navTaskQueueMap'].get(agent['robotName'])
+                and not payload['data'].get('runningTaskMap', {}).get(agent['robotName'])
+                and not payload['data'].get('navTaskQueueMap', {}).get(agent['robotName'])
                 and context['locked_stations'].get(agent['startPoint']) == agent['robotName']
             })
             # A robot leaving agents still occupies its reported locks after completion.

@@ -29,7 +29,7 @@ def business_roles(data=None, realtime_data=None):
                     seq = old['seq'] if (old and old['end'] == start and old['cursor'] < len(old['seq'])
                                         and old['seq'][old['cursor']] == end) else []
                 else:
-                    seq = list(run['stationList'])
+                    seq = [s for s in run.get('stationList', []) if s is not None and s != '']
                 if old and old['seq'] == seq and old['end'] == end:
                     # Replanning/duplicate requests do not advance a business stage.
                     continue
@@ -525,7 +525,7 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
                 elif not owner_tl and wire_exits:
                     if release is not None and origin<release and impending and any(w.start<release and w.end>origin for w in hits):reason='KNOWN_REGION_WINDOW_OVERLAP'
             if reason:
-                self._unknown_region_dependencies=getattr(self,'_unknown_region_dependencies',set())|set(a['areaContainPoints'])|{w['startPoint'] for w in payload['data']['runningTaskMap'].get(name,[])+payload['data']['navTaskQueueMap'].get(name,[])}|{w['endPoint'] for w in payload['data']['runningTaskMap'].get(name,[])+payload['data']['navTaskQueueMap'].get(name,[])}
+                self._unknown_region_dependencies=getattr(self,'_unknown_region_dependencies',set())|set(a['areaContainPoints'])|{w['startPoint'] for w in payload['data'].get('runningTaskMap', {}).get(name,[])+payload['data'].get('navTaskQueueMap', {}).get(name,[])}|{w['endPoint'] for w in payload['data'].get('runningTaskMap', {}).get(name,[])+payload['data'].get('navTaskQueueMap', {}).get(name,[])}
                 triggers.append(ConflictDetail(ConflictType.REGION,[aid],a['areaName'],1,{'region_id':a['region_id'],'conflict_start':max(entry,origin)},reason))
     previous_locks=(previous_data['lockedStations'] if previous_data is not None
                     else initial.get('locked_stations',{}))
@@ -536,8 +536,8 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
     if previous_data is not None:
         watched.update({point:owner for point,owner in previous_locks.items()
                         if idle_owner(owner)
-                        and not previous_data['runningTaskMap'].get(owner)
-                        and not previous_data['navTaskQueueMap'].get(owner)})
+                        and not previous_data.get('runningTaskMap', {}).get(owner)
+                        and not previous_data.get('navTaskQueueMap', {}).get(owner)})
     for point,owner in watched.items():
         if previous_locks.get(point)==owner and point not in station_locks:
             node=md['node_id_by_group_and_name'].get(next((key for key in md['node_id_by_group_and_name'] if key[1]==point),None))
@@ -588,8 +588,8 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
             if aid==owner_id:continue
             w=next((w for w in t.node_windows.get(node,[]) if w.end>origin),None)
             was_moving = bool(previous_data and (
-                previous_data['runningTaskMap'].get(owner)
-                or previous_data['navTaskQueueMap'].get(owner)))
+                previous_data.get('runningTaskMap', {}).get(owner)
+                or previous_data.get('navTaskQueueMap', {}).get(owner)))
             from optical.terminal_occupancy import reported_parked
             parked_now = parked and was_moving and reported_parked(c, owner, point)
             constraints_changed = bool(previous_data and

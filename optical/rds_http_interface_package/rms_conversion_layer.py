@@ -1662,7 +1662,7 @@ def _exact_keys(value: Mapping[str, Any], expected: Sequence[str], path: str) ->
         raise ContractError(f"{path} fields mismatch: {'; '.join(parts)}")
 
 
-def _parse_json_text(value: Any, path: str, expected_type: type) -> Any:
+def _parse_json_text(value: Any, path: str, expected_type: Optional[type]) -> Any:
     if value is None:
         return None
     text = _str(value, path, allow_empty=True)
@@ -1670,7 +1670,7 @@ def _parse_json_text(value: Any, path: str, expected_type: type) -> Any:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
         raise ContractError(f"{path} must contain valid JSON text: {exc.msg}") from None
-    if not isinstance(parsed, expected_type):
+    if expected_type is not None and not isinstance(parsed, expected_type):
         raise ContractError(f"{path} decoded value must be {expected_type.__name__}")
     return parsed
 
@@ -1744,7 +1744,7 @@ def _validate_control_areas(raw: Any) -> None:
         for name in ("areaName", "mapName", "areaCenterPoint", "robotId"):
             if area.get(name) is not None and not isinstance(area.get(name), str):
                 raise ContractError(f"{path}.{name} must be string or null")
-        _parse_json_text(area.get("areaInfo"), f"{path}.areaInfo", dict)
+        _parse_json_text(area.get("areaInfo"), f"{path}.areaInfo", None)
         points = _parse_json_text(area.get("areaContainPoints"), f"{path}.areaContainPoints", list)
         if points is not None:
             for j, point in enumerate(points):
@@ -1821,10 +1821,10 @@ def _resolve_forbidden_group(
 
 def _validate_forbidden_area(raw: Any) -> None:
     area = _obj(raw, "data.forbiddenArea")
-    _exact_keys(area, ("forbiddenPoints", "forbiddenPaths"), "data.forbiddenArea")
+    _exact_keys({"forbiddenPaths": [], **area}, ("forbiddenPoints", "forbiddenPaths"), "data.forbiddenArea")
     for i, point in enumerate(_arr(area.get("forbiddenPoints"), "data.forbiddenArea.forbiddenPoints")):
         _str(point, f"data.forbiddenArea.forbiddenPoints[{i}]")
-    for i, value in enumerate(_arr(area.get("forbiddenPaths"), "data.forbiddenArea.forbiddenPaths")):
+    for i, value in enumerate(_arr(area.get("forbiddenPaths", []), "data.forbiddenArea.forbiddenPaths")):
         edge = _obj(value, f"data.forbiddenArea.forbiddenPaths[{i}]")
         path = f"data.forbiddenArea.forbiddenPaths[{i}]"
         allowed = {"groupName", "startPoint", "endPoint", "curveLength"}
@@ -1851,6 +1851,8 @@ def _normalize_forbidden_paths_for_processing(payload: Mapping[str, Any]) -> Dic
     The existing matrix converter is group-aware and requires it internally.
     """
     value = deepcopy(payload)
+    value["data"].setdefault("navTaskQueueMap", {})
+    value["data"].setdefault("runningTaskMap", {})
     # The target DTO permits nullable control-area text fields, while the
     # existing core parser expects areaContainPoints to decode as an array.
     # Normalize only the internal copy; rms_context retains the original wire data.
@@ -1858,7 +1860,7 @@ def _normalize_forbidden_paths_for_processing(payload: Mapping[str, Any]) -> Dic
         if area.get("areaContainPoints") is None:
             area["areaContainPoints"] = "[]"
     topology = _validate_path_list(value["data"]["pathList"])
-    for i, edge in enumerate(value["data"]["forbiddenArea"]["forbiddenPaths"]):
+    for i, edge in enumerate(value["data"]["forbiddenArea"].setdefault("forbiddenPaths", [])):
         edge["groupName"] = _resolve_forbidden_group(
             edge,
             topology,
@@ -1879,9 +1881,11 @@ def _validate_robot_runs(raw: Any) -> None:
     mapping = _obj(raw, "data.robotRunDTOListMap")
     for robot, value in mapping.items():
         run = _obj(value, f"data.robotRunDTOListMap[{robot!r}]")
-        _exact_keys(run, ROBOT_RUN_FIELDS, f"data.robotRunDTOListMap[{robot!r}]")
-        stations = _arr(run.get("stationList"), f"data.robotRunDTOListMap[{robot!r}].stationList")
+        _exact_keys({"stationList": [], **run}, ROBOT_RUN_FIELDS, f"data.robotRunDTOListMap[{robot!r}]")
+        stations = _arr(run.get("stationList", []), f"data.robotRunDTOListMap[{robot!r}].stationList")
         for i, station in enumerate(stations):
+            if station is None or station == "":
+                continue
             _str(station, f"data.robotRunDTOListMap[{robot!r}].stationList[{i}]")
         priority = run.get("priority")
         if isinstance(priority, bool) or not isinstance(priority, int) or priority not in (1, 2, 3):
@@ -1898,6 +1902,8 @@ def _validate_common(payload: Mapping[str, Any], expected_fields: Sequence[str])
 
 def _validate_common_data(data, expected_fields):
     data = dict(data)
+    data.setdefault("navTaskQueueMap", {})
+    data.setdefault("runningTaskMap", {})
     data.setdefault("robotForElevatorFSMMap", {})
     _exact_keys(data, expected_fields, "request.data")
     _validate_path_list(data.get("pathList"))
@@ -2012,7 +2018,7 @@ def to_internal_active(
         robot = task.get("rms_robot_name")
         group = task.get("rms_group_name")
         run = data["robotRunDTOListMap"].get(robot)
-        station_names = list(run["stationList"]) if run is not None else []
+        station_names = [s for s in run.get("stationList", []) if s is not None and s != ""] if run is not None else []
         task["waypoints"] = []
         priority = int(run["priority"]) if run is not None else 1
         task["priority"] = priority
@@ -2054,8 +2060,8 @@ def to_internal_active(
         "target_stations_by_robot": target_stations,
         "control_areas": normalized_control_areas,
         "control_areas_full": deepcopy(wire_data["controlAreas"]),
-        "nav_task_queue_map": deepcopy(wire_data["navTaskQueueMap"]),
-        "running_task_map": deepcopy(wire_data["runningTaskMap"]),
+        "nav_task_queue_map": deepcopy(wire_data.get("navTaskQueueMap", {})),
+        "running_task_map": deepcopy(wire_data.get("runningTaskMap", {})),
         "task_status_map": {},
         "locked_stations": deepcopy(wire_data["lockedStations"]),
         "forbidden_area": deepcopy(wire_data["forbiddenArea"]),
@@ -2213,7 +2219,7 @@ def _topology_tables(active_payload: Mapping[str, Any]):
                 edge_lengths[(group, start, end)] = list(lengths)
     forbidden_points = set(map(str, data["forbiddenArea"]["forbiddenPoints"]))
     forbidden_edges = set()
-    for i, edge in enumerate(data['forbiddenArea']['forbiddenPaths']):
+    for i, edge in enumerate(data['forbiddenArea'].get('forbiddenPaths', [])):
         native_group = _resolve_forbidden_group(edge, native_lengths,
             f'data.forbiddenArea.forbiddenPaths[{i}]')
         for group, accessible in access.items():
@@ -2454,8 +2460,6 @@ def build_callback_payload(
         "processingTime": processing_time,
         "result": json.dumps(list(inner_results), ensure_ascii=False, separators=(",", ":")),
     }
-    if info is not None:
-        payload["info"] = info
     return payload
 
 
