@@ -8,6 +8,8 @@ from optical.conflict_module import ConflictDetail, ConflictType
 from optical.timeline_engine import TimelineEngine, AGVStateAtTime
 from optical.astar_module import AStarPlanner
 
+_REPEATED_WAIT_AVOIDANCE = "local oscillation: repeated wait upgraded to spatial avoidance"
+
 
 # -------------------------
 # 数据结构
@@ -2935,7 +2937,7 @@ class AGVReplanner:
             s=states[low_id],
             st_low=low_at,
             priority="low",
-            reason="local oscillation: repeated wait upgraded to spatial avoidance",
+            reason=_REPEATED_WAIT_AVOIDANCE,
             high_agv=states[high_id],
             conflict=conflict,
             require_high_pass_yield_before_resume=True,
@@ -2954,6 +2956,75 @@ class AGVReplanner:
         output = [high_result, replacement]
         self._record_active_local_yield_order(conflict, output)
         return output
+
+    def mutual_wait_cuts(self, iterations, index):
+        """Return each vehicle's removable interval as (path index, start, end)."""
+        row = iterations[index]
+        avoid = next((r for r in row['replan_results'] or () if getattr(r, 'reason', '') == _REPEATED_WAIT_AVOIDANCE
+                      and r.strategy == 'reroute' and r.status == 'success'), None)
+        if avoid is None:
+            return {}
+        pair = set(avoid.source_conflict_agv_ids)
+        spans = {}
+        for j in range(index - 1, -1, -1):
+            previous = iterations[j]
+            actions = [r for r in previous['replan_results'] or () if getattr(r, 'strategy', None) != 'keep']
+            if previous['release_time'] != row['release_time'] or len(actions) != 1:
+                break
+            wait = actions[0]
+            if (getattr(wait, 'strategy', None) != 'wait' or wait.status != 'success'
+                    or set(wait.source_conflict_agv_ids) != pair):
+                break
+            visit = (wait.action_node, wait.action_occurrence)
+            next_visit, next_start, end = spans.get(wait.agv_id, (visit, wait.wait_end_time, wait.wait_end_time))
+            if next_visit != visit or abs(next_start - wait.wait_end_time) > 1e-6:
+                break
+            spans[wait.agv_id] = (visit, wait.wait_start_time, end)
+        if len(pair) != 2 or spans.keys() != pair:
+            return {}
+
+        engine = self.timeline_engine
+        indices, windows = {}, {}
+        for agv, (visit, start, end) in spans.items():
+            tl = engine.timelines[agv]
+            visits = self._build_occ_list(tl.path)
+            if visit not in visits:
+                return {}
+            idx = visits.index(visit)
+            if idx < engine.rms_replan_start_indices.get(agv, 0):
+                return {}
+            fixed = engine.rms_execution_profiles.get(agv, {}).get('fixed_waits', {})
+            indices[agv] = idx
+            windows[agv] = (max(start, tl.arrival_times[idx] + fixed.get(idx, tl.node_stay_time)),
+                            min(end, tl.leave_times[idx]))
+        yielding = avoid.agv_id
+        passing, = pair - {yielding}
+        yield_index, pass_index = indices[yielding], indices[passing]
+        yield_route, pass_route = engine.timelines[yielding], engine.timelines[passing]
+        if (spans[yielding][0] != (avoid.action_node, avoid.action_occurrence)
+                or yield_route.path[yield_index + 1:yield_index + 2] != [avoid.yield_node]):
+            return {}
+        start = max(w[0] for w in windows.values())
+        end = min(w[1] for w in windows.values())
+        overlap = end - start
+        if overlap <= 1e-6:
+            return {}
+        cuts = {agv: (idx, start, end) for agv, idx in indices.items()}
+        # Optical RMS requests only the next station and holds its source until arrival.
+        next_station = pass_route.path[pass_index + 1:pass_index + 2]
+        if next_station == [avoid.action_node]:
+            release = yield_route.arrival_times[yield_index + 1] - overlap
+            earliest = engine.departure_after_station_release(
+                yielding, yield_index, avoid.action_node, release, self.safety_interval)
+            pass_departure = pass_route.leave_times[pass_index]
+            if abs(pass_departure - spans[passing][2]) <= 1e-6:
+                depart = max(windows[passing][0], earliest)
+                if depart >= pass_departure - 1e-6:
+                    return {}
+                cuts[passing] = (pass_index, depart, pass_departure)
+            elif pass_departure - overlap < earliest:
+                return {}
+        return cuts
 
     def replan_all(self, conflicts: List[ConflictDetail], states: Dict[int, AGVState]) -> List[ReplanResult]:
         """

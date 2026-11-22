@@ -3,8 +3,7 @@
 param(
     [string]$LogFile = "",
     [string]$LogLevel = "INFO",
-    [switch]$NoCallback,
-    [string]$PythonExe = 'python'
+    [switch]$NoCallback
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,4 +39,4 @@ Write-Host "RDS_CALLBACK_DISABLED = $(if ($NoCallback) {'1'} else {'0'})"
 Write-Host "listen              = $($Config.listenHost):$($Config.listenPort)"
 if ($LogFile) { Write-Host "log file            = $LogFile" }
 
-& $PythonExe -m uvicorn planner_entry:app --app-dir "$Root\.." --host $Config.listenHost --port $Config.listenPort
+python -m uvicorn planner_entry:app --app-dir "$Root\.." --host $Config.listenHost --port $Config.listenPort

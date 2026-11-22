@@ -1,4 +1,5 @@
 # timeline_engine.py
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Dict, List, Tuple, Optional, Any
 from collections import defaultdict
@@ -818,6 +819,40 @@ class TimelineEngine:
         self.timelines[agv_id] = tl
         self._add_timeline_to_global_index(tl)
 
+    def without_wait_intervals(self, cuts):
+        """Rebuild the affected reservations on a candidate timeline for validation."""
+        topology = (self.map_data, self.reachable, self.distance, self.node_enabled, self.edge_enabled)
+        candidate = deepcopy(self, {id(value): value for value in topology})
+        for agv, (idx, start, end) in cuts.items():
+            def advance(t):
+                return t - max(0.0, min(t, end) - start)
+
+            old = self.timelines[agv]
+            visits = self._build_occ_list(old.path)
+            dwell = candidate._agv_extra_stay_acc_occ[agv]
+            fixed = self.rms_execution_profiles.get(agv, {}).get('fixed_waits', {}).get(idx, old.node_stay_time)
+            dwell[visits[idx]] = max(0.0, advance(old.leave_times[idx]) - old.arrival_times[idx] - fixed)
+            for ledger in (candidate._agv_abs_leave_acc_occ[agv], candidate._agv_wait_start_acc_occ[agv]):
+                for visit in visits[idx:]:
+                    if visit in ledger:
+                        ledger[visit] = advance(ledger[visit])
+            rollback = getattr(candidate, 'rollback_priority_registry', {}).get(agv)
+            if rollback:
+                for key in ('start_time', 'end_time'):
+                    rollback[key] = advance(rollback[key])
+            try:
+                candidate.update_agv_timeline(
+                    agv, extra_stay_by_index=candidate._project_acc_wait_to_path_index(agv, old.path),
+                    no_preoccupy_indices=old.no_preoccupy_indices, strategy_barrier_indices=old.strategy_barrier_indices,
+                    strategy_edge_indices=old.strategy_edge_indices)
+            except ValueError:
+                return None
+            new = candidate.timelines[agv]
+            for before, after in ((old.arrival_times, new.arrival_times), (old.leave_times, new.leave_times)):
+                if any(abs(advance(a) - b) > 1e-6 for a, b in zip(before, after)):
+                    return None
+        return candidate
+
     def batch_update(self, updates: Dict[int, Dict[str, Any]]):
         for agv_id, u in updates.items():
             self.update_agv_timeline(
@@ -1134,17 +1169,22 @@ class TimelineEngine:
         if high_clear is None:
             high_clear = t0
 
-        wait_end = max(wait_start, high_clear + safety_interval)
-        profile = self.rms_execution_profiles.get(high_agv_id, {})
-        interval = profile.get('frame_interval', 0.)
         node = conflict_time_info.get("node_index")
         index = conflict_time_info.get("agv1_path_index" if a1 == high_agv_id else "agv2_path_index")
-        if interval > 0 and index in (0, 1) and node in profile['locks'] and np.isfinite(high_clear):
+        earliest = self.departure_after_station_release(high_agv_id, index, node, high_clear, safety_interval)
+        return wait_start, max(wait_start, earliest)
+
+    def departure_after_station_release(self, owner, index, node, release, safety_interval):
+        """Allow passage after the optical release margin and any pending lock confirmation."""
+        earliest = release + safety_interval
+        profile = self.rms_execution_profiles.get(owner, {})
+        interval = profile.get('frame_interval', 0.)
+        if interval > 0 and index in (0, 1) and node in profile['locks'] and np.isfinite(release):
             observed = profile['observed_at']
-            if high_clear > observed:
-                confirmation = observed + np.ceil((high_clear - observed) / interval) * interval
-                wait_end = max(wait_end, confirmation)
-        return wait_start, wait_end
+            if release > observed:
+                confirmation = observed + np.ceil((release - observed) / interval) * interval
+                earliest = max(earliest, confirmation)
+        return earliest
 
     def estimate_high_pass_action_time(self, conflict_time_info: Dict[str, Any], high_agv_id: int) -> Optional[float]:
         """

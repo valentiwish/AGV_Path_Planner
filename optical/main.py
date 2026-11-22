@@ -447,6 +447,33 @@ def main(
                 if agv_id_r in agv_states and is_success and strategy in ("wait", "reroute") and new_path:
                     agv_states[agv_id_r].path = list(new_path)
 
+    def remaining_conflicts(checker, handled=()):
+        timeline = checker.timeline_engine
+        ids = sorted(timeline.timelines)
+        conflicts = list(checker.detect_conflicts(
+            all_paths=[timeline.get_agv_path(agv) for agv in ids],
+            agv_speeds=[timeline.timelines[agv].speed for agv in ids], agv_ids=ids,
+            node_stay_time=node_stay_time, safety_interval=replanner.safety_interval,
+            rebuild_timeline=False)) if ids else []
+        conflicts.extend(idle_resource_conflicts(timeline, agv_states, map_data, handled))
+        return conflicts
+
+    # Finalize only successful oscillation escapes. Earlier encounters can shift later ones.
+    for index in reversed(range(len(iteration_logs))):
+        cuts = replanner.mutual_wait_cuts(iteration_logs, index)
+        if not cuts:
+            continue
+        candidate = shared_timeline.without_wait_intervals(cuts)
+        if candidate is None:
+            continue
+        checker = ConflictDetector(map_data, candidate.occupy_ahead, candidate, enable_pair_gate=False)
+        if remaining_conflicts(checker):
+            continue
+        shared_timeline = replanner.timeline_engine = candidate
+        final_conflicts = []
+        departures = {agv: candidate.timelines[agv].leave_times[idx] for agv, (idx, _, _) in cuts.items()}
+        algorithm_log(f"[ITER {iteration_logs[index]['iter']}] 缩短避让前互等，全车复检通过，AGV 离开时刻 {departures}")
+
     # 7) 回填最终路径
     for agv_id, st in agv_states.items():
         task_id = agv_to_task.get(agv_id)
@@ -492,17 +519,9 @@ def main(
     }
     if planning_time_context is not None:
         planning_time_context.record_original_timelines(shared_timeline.timelines, map_data)
-    final_ids = sorted(shared_timeline.timelines)
-    final_conflicts = list(detector.detect_conflicts(
-        all_paths=[shared_timeline.get_agv_path(agv_id) for agv_id in final_ids],
-        agv_speeds=[shared_timeline.timelines[agv_id].speed for agv_id in final_ids],
-        agv_ids=final_ids,
-        node_stay_time=node_stay_time,
-        safety_interval=2.0,
-        rebuild_timeline=False,
-    )) if final_ids else []
-    final_conflicts.extend(idle_resource_conflicts(
-        shared_timeline, agv_states, map_data, handled_idle_resources))
+    # A replacement timeline already passed the full check without the old pair gates.
+    if shared_timeline is detector.timeline_engine:
+        final_conflicts = remaining_conflicts(detector, handled_idle_resources)
     return {
         "map_data": map_data,
         "robots_data": robots_data,
