@@ -37,6 +37,17 @@ def _body_size(request: Request) -> Any:
 
 
 
+def _invalid_input(trace, exc):
+    trace.mark(
+        "输入校验失败", ok=False, error=str(exc), location=_exception_location(exc)
+    )
+    trace.set_result(
+        trace_summary("2.3.2", False, http=400, detail=f"输入校验失败 | {str(exc)[:160]}")
+    )
+    trace.emit(level=30)
+    return JSONResponse(status_code=400, content={"status": "failed", "info": planning_failure_info(exc)})
+
+
 async def handle_active_request(request: Request, resolve):
     received_at = time.time()
     trace = RequestTrace(
@@ -70,14 +81,7 @@ async def handle_active_request(request: Request, resolve):
         validate, accept = resolve(data)
         validate(data)
     except CONTRACT_ERRORS as exc:
-        trace.mark(
-            "输入校验失败", ok=False, error=str(exc), location=_exception_location(exc)
-        )
-        trace.set_result(
-            trace_summary("2.3.2", False, http=400, detail=f"输入校验失败 | {str(exc)[:160]}")
-        )
-        trace.emit(level=30)
-        return JSONResponse(status_code=400, content={"status": "failed", "info": planning_failure_info(exc)})
+        return _invalid_input(trace, exc)
     except Exception as exc:
         trace.mark(
             "输入校验异常", ok=False, error=f"invalid JSON: {exc}",
@@ -89,4 +93,8 @@ async def handle_active_request(request: Request, resolve):
         trace.emit(level=30)
         return JSONResponse(status_code=400, content={"status": "failed", "info": f"请求 JSON 无法解析：{exc}；请检查请求格式"})
 
-    return await accept(payload, trace, received_at)
+    try:
+        return await accept(payload, trace, received_at)
+    except CONTRACT_ERRORS as exc:
+        # The multi-vehicle preview can detect a semantic input error after validation.
+        return _invalid_input(trace, exc)
