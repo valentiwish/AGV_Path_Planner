@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+from rms_topology import DirectedStations, edge_node_keys, grouped_forbidden_paths, resolve_elevator_edges
+from optical.algorithm_logging import algorithm_log
 from optical.rds_http_interface_package.planner_config import allowed_area_types
 try:
     from .planner_settings import NODE_STAY_TIME
@@ -280,33 +282,6 @@ class InternalRealtimeInput:
             )
 
 
-def _edge_node_keys(edge):
-    """Virtual connections keep the native group of each endpoint."""
-    return ((edge.get('_from_group', edge['groupName']), edge['startPoint']),
-            (edge.get('_to_group', edge['groupName']), edge['endPoint']))
-
-
-def _elevator_group_access(edges):
-    """Group aliases are available only through explicitly supplied virtual edges."""
-    links = {}
-    for edge in edges:
-        source, target = _edge_node_keys(edge)
-        links.setdefault(source[0], set())
-        links.setdefault(target[0], set())
-        if edge['groupName'] is None:
-            links[source[0]].add(target[0])
-    access = {}
-    for group in links:
-        reached, pending = {group}, [group]
-        while pending:
-            for target in links[pending.pop()]:
-                if target not in reached:
-                    reached.add(target)
-                    pending.append(target)
-        access[group] = reached
-    return access
-
-
 class _RMSInternalBuilder:
     """Shared builders for the v2 ten-field and nine-field converters."""
 
@@ -317,7 +292,7 @@ class _RMSInternalBuilder:
         if self.default_speed <= 0:
             raise RMSInputError("default_speed must be greater than zero")
 
-    def _normalize_edges(self, values: Sequence[Any]):
+    def _normalize_edges(self, values: Sequence[Any], diagnostics=None):
         edges: List[Dict[str, Any]] = []
         node_keys: List[Tuple[str, str]] = []
         seen_nodes = set()
@@ -352,21 +327,11 @@ class _RMSInternalBuilder:
                         seen_nodes.add(key)
                         node_keys.append(key)
 
-        groups_by_name = defaultdict(set)
-        for group, station in node_keys:
-            groups_by_name[station].add(group)
-        for edge in edges:
-            if edge['groupName'] is None:
-                for field, group_field in (('startPoint', '_from_group'), ('endPoint', '_to_group')):
-                    groups = groups_by_name[edge[field]]
-                    if len(groups) != 1:
-                        raise RMSInputError(f"elevator endpoint {edge[field]} must identify one existing grouped station")
-                    edge[group_field] = next(iter(groups))
-
-        return edges, node_keys
+        return resolve_elevator_edges(edges, node_keys, diagnostics), node_keys
 
     def _build_map(self, edges, node_keys):
-        node_id_by_key = {key: index for index, key in enumerate(node_keys)}
+        topology = DirectedStations(edges, node_keys)
+        node_id_by_key = topology.lookup
         node_count = len(node_keys)
         reachable = np.zeros((node_count, node_count), dtype=int)
         distance = np.zeros((node_count, node_count), dtype=float)
@@ -378,7 +343,7 @@ class _RMSInternalBuilder:
             start = edge["startPoint"]
             end = edge["endPoint"]
             length = edge["curveLength"]
-            source_key, target_key = _edge_node_keys(edge)
+            source_key, target_key = edge_node_keys(edge)
             source = node_id_by_key[source_key]
             target = node_id_by_key[target_key]
 
@@ -406,13 +371,6 @@ class _RMSInternalBuilder:
         unambiguous_names = {
             station: ids[0] for station, ids in node_ids_by_name.items() if len(ids) == 1
         }
-        if any(edge['groupName'] is None for edge in edges):
-            # Aliases point to existing node IDs, never to duplicated nodes.
-            # The directed adjacency matrix still requires an actual edge.
-            for group, accessible in _elevator_group_access(edges).items():
-                for native_group, station in node_keys:
-                    if native_group in accessible:
-                        node_id_by_key.setdefault((group, station), node_id_by_key[(native_group, station)])
         positions = self._build_topology_layout(node_count, topology_edges)
 
         return {
@@ -432,6 +390,7 @@ class _RMSInternalBuilder:
             "edge_enabled": edge_enabled,
             "node_names": names,
             "node_keys": list(node_keys),
+            "station_topology": topology,
             "node_id_by_group_and_name": dict(node_id_by_key),
             "node_ids_by_name": node_ids_by_name,
             # Compatibility for old helpers: only globally unambiguous names
@@ -446,7 +405,7 @@ class _RMSInternalBuilder:
         }
 
 
-    def _normalize_forbidden_area(self, raw):
+    def _normalize_forbidden_area(self, raw, edges):
         if raw is None:
             return {"forbiddenPoints": [], "forbiddenPaths": []}
         area = self._object(raw, "data.forbiddenArea")
@@ -468,11 +427,14 @@ class _RMSInternalBuilder:
             if length < 0:
                 raise RMSInputError(f"{path}.curveLength must be non-negative")
             paths.append({
-                "groupName": self._required_string(edge.get("groupName"), f"{path}.groupName"),
+                "groupName": (self._required_string(edge["groupName"], f"{path}.groupName")
+                              if edge.get("groupName") is not None else None),
                 "startPoint": self._required_string(edge.get("startPoint"), f"{path}.startPoint"),
                 "endPoint": self._required_string(edge.get("endPoint"), f"{path}.endPoint"),
                 "curveLength": length,
             })
+        if any(rule["groupName"] is None for rule in paths):
+            paths = grouped_forbidden_paths(paths, edges, RMSInputError)
         return {"forbiddenPoints": points, "forbiddenPaths": paths}
 
     def _apply_forbidden_area(self, map_data, forbidden_area, diagnostics):
@@ -486,10 +448,10 @@ class _RMSInternalBuilder:
                 map_data["node_enabled"][0, node_id] = 0
                 map_data["forbidden_zone_ids"][0, node_id] = forbidden_zone_id
 
-        lookup = map_data["node_id_by_group_and_name"]
+        topology = map_data["station_topology"]
         for edge in forbidden_area["forbiddenPaths"]:
-            source = lookup.get((edge["groupName"], edge["startPoint"]))
-            target = lookup.get((edge["groupName"], edge["endPoint"]))
+            source = topology.native.get((edge["groupName"], edge["startPoint"]))
+            target = topology.next.get(source, {}).get(edge["endPoint"])
             if source is None or target is None or not map_data["reachable"][source, target]:
                 diagnostics.append(
                     "forbiddenPaths references unknown directed edge "
@@ -499,7 +461,7 @@ class _RMSInternalBuilder:
             map_data["edge_enabled"][source, target] = 0
 
 
-    def _build_agents_and_tasks(self, agents, map_data):
+    def _build_agents_and_tasks(self, agents, map_data, data):
         robots_data = []
         tasks_data = []
         robot_name_by_agv_id = {}
@@ -507,7 +469,7 @@ class _RMSInternalBuilder:
         task_id_by_robot_name = {}
         group_by_agv_id = {}
         target_stations_by_robot = {}
-        lookup = map_data["node_id_by_group_and_name"]
+        topology = map_data["station_topology"]
 
         for index, raw in enumerate(agents):
             path = f"data.agents[{index}]"
@@ -519,10 +481,11 @@ class _RMSInternalBuilder:
             if robot_name in agv_id_by_robot_name:
                 raise RMSInputError(f"duplicate data.agents robotName {robot_name!r}")
 
-            start_id = lookup.get((group, start))
-            end_id = lookup.get((group, end))
+            start_id = topology.boundary(group, start, data.get('runningTaskMap', {}).get(robot_name, []),
+                                         data.get('navTaskQueueMap', {}).get(robot_name, []), RMSInputError)
             if start_id is None:
                 raise RMSInputError(f"机器人 {robot_name} 的起点站点 {start} 不存在于地图组 {group}；请检查地图站点配置")
+            end_id = topology.destination(group, end, start_id, RMSInputError)
             if end_id is None:
                 raise RMSInputError(f"机器人 {robot_name} 的目标站点 {end} 不存在于地图组 {group}；请检查地图站点配置")
 
@@ -788,14 +751,14 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
         running_task_map = self._object(data.get("runningTaskMap", {}), "data.runningTaskMap")
         task_status_map = self._object(data.get("taskStatusMap", {}), "data.taskStatusMap")
         locked_stations = self._object(data.get("lockedStations", {}), "data.lockedStations")
-        forbidden_area = self._normalize_forbidden_area(data.get("forbiddenArea"))
         elevator_map = self._object(
             data.get("robotForElevatorFSMMap", {}), "data.robotForElevatorFSMMap"
         )
 
-        normalized_edges, node_keys = self._normalize_edges(path_list)
-        map_data = self._build_map(normalized_edges, node_keys)
         diagnostics: List[str] = []
+        normalized_edges, node_keys = self._normalize_edges(path_list, diagnostics)
+        map_data = self._build_map(normalized_edges, node_keys)
+        forbidden_area = self._normalize_forbidden_area(data.get("forbiddenArea"), normalized_edges)
         stay_time = self.default_node_stay_time if node_stay_time is None else self._finite_number(
             node_stay_time, "node_stay_time"
         )
@@ -808,7 +771,7 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
         self._apply_forbidden_area(map_data, forbidden_area, diagnostics)
 
         robots_data, tasks_data, identity = self._build_agents_and_tasks(
-            agents=agents, map_data=map_data
+            agents=agents, map_data=map_data, data=data
         )
 
         runtime_paths_by_agv_id: Dict[int, List[int]] = {}
@@ -833,10 +796,11 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
             )
 
             running_path = self._steps_to_node_path(
-                running_steps, group, map_data, f"data.runningTaskMap[{robot_name!r}]", diagnostics
+                running_steps, group, map_data, f"data.runningTaskMap[{robot_name!r}]", diagnostics, following=nav_steps
             )
             nav_path = self._steps_to_node_path(
-                nav_steps, group, map_data, f"data.navTaskQueueMap[{robot_name!r}]", diagnostics
+                nav_steps, group, map_data, f"data.navTaskQueueMap[{robot_name!r}]", diagnostics,
+                start_node=running_path[-1] if running_path else None,
             )
             combined_path = self._join_runtime_paths(running_path, nav_path, robot_name, diagnostics)
 
@@ -850,7 +814,7 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
                     group,
                     map_data,
                     f"data.taskStatusMap[{robot_name!r}]",
-                    diagnostics,
+                    diagnostics, combined_path,
                 )
                 normalized_status = task_status_by_agv_id[int(agv_id)]
                 latest = select_current_task_status(normalized_status, running_steps) or {}
@@ -1165,63 +1129,29 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
 
         return active_running, aligned_nav
 
-    def _steps_to_node_path(self, steps, group, map_data, path, diagnostics):
-        node_path: List[int] = []
-        lookup = map_data["node_id_by_group_and_name"]
-
+    def _steps_to_node_path(self, steps, group, map_data, path, diagnostics, start_node=None, following=()):
+        active = []
         for index, raw in enumerate(steps):
             step_path = f"{path}[{index}]"
             step = self._object(raw, step_path)
-            completed = bool(step.get("completed", False))
-            if completed:
+            if step.get("completed", False):
                 continue
-
-            start = self._required_string(step.get("startPoint"), f"{step_path}.startPoint")
-            end = self._required_string(step.get("endPoint"), f"{step_path}.endPoint")
-            source = lookup.get((group, start))
-            target = lookup.get((group, end))
-            if source is None:
-                raise RMSInputError(f"{step_path}.startPoint {start!r} is not in group {group!r} pathList")
-            if target is None:
-                raise RMSInputError(f"{step_path}.endPoint {end!r} is not in group {group!r} pathList")
-            if int(source) == int(target):
-                stationary_length = self._finite_number(
-                    step.get("totalCurveLength", 0.0),
-                    f"{step_path}.totalCurveLength",
-                )
-                if float(stationary_length) < 0:
-                    raise RMSInputError(
-                        f"{step_path} stationary wait/lock occurrence must have "
-                        "non-negative totalCurveLength"
-                    )
-                diagnostics.append(
-                    f"{step_path} decoded from RMS wait wire encoding; "
-                    "the internal path keeps one physical node"
-                )
-                # Repeated points belong to the RMS wire format only.  Keep a
-                # single physical node in all planner-side paths.
-                if not node_path:
-                    node_path.append(int(source))
-                elif node_path[-1] != int(source):
-                    diagnostics.append(
-                        f"{step_path} is discontinuous after node {node_path[-1]}; unreliable tail ignored"
-                    )
-                    break
-                continue
-            elif not map_data["reachable"][source, target]:
-                raise RMSInputError(f"{step_path} references non-topology edge {group}:{start}->{end}")
-
-            if not node_path:
-                node_path.extend([int(source), int(target)])
-            elif node_path[-1] == int(source):
-                node_path.append(int(target))
-            else:
-                diagnostics.append(
-                    f"{step_path} is discontinuous after node {node_path[-1]}; unreliable tail ignored"
-                )
+            a = self._required_string(step.get("startPoint"), f"{step_path}.startPoint")
+            b = self._required_string(step.get("endPoint"), f"{step_path}.endPoint")
+            if active and active[-1]["endPoint"] != a:
+                diagnostics.append(f"{step_path} is discontinuous; unreliable tail ignored")
                 break
-
-        return node_path
+            if a == b:
+                if self._finite_number(step.get("totalCurveLength", 0.0), f"{step_path}.totalCurveLength") < 0:
+                    raise RMSInputError(f"{step_path} stationary wait duration must be non-negative")
+                diagnostics.append(f"{step_path} decoded from RMS wait wire encoding; the internal path keeps one physical node")
+            active.append(step)
+        suffix = [step for step in following if not step.get('completed')]
+        if active and suffix and active[-1]['endPoint'] == suffix[0]['startPoint']:
+            nodes = map_data["station_topology"].walk(group, active + suffix, RMSInputError, start_node)[:len(active) + 1]
+        else:
+            nodes = map_data["station_topology"].walk(group, active, RMSInputError, start_node)
+        return [node for i, node in enumerate(nodes) if not i or node != nodes[i - 1]]
 
     @staticmethod
     def _join_runtime_paths(running_path, nav_path, robot_name, diagnostics):
@@ -1236,7 +1166,7 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
         )
         return list(running_path) + list(nav_path)
 
-    def _normalize_task_status(self, raw, group, map_data, path, diagnostics):
+    def _normalize_task_status(self, raw, group, map_data, path, diagnostics, runtime_path=()):
         status = self._object(raw, path)
         package = status.get("task_status_package") or {}
         package = self._object(package, f"{path}.task_status_package")
@@ -1270,6 +1200,15 @@ class RMSRealtimeSnapshotConverter(_RMSInternalBuilder):
             out["target_node"] = lookup.get((group, str(target_name)))
             if out["target_node"] is None:
                 diagnostics.append(f"{path}.target_name {target_name!r} is not in group {group!r} pathList")
+        if source_name is not None and source_name == target_name:
+            node = map_data['station_topology'].station_on_path(group, source_name, runtime_path)
+            out['source_node'] = out['target_node'] = node
+            return out
+        names = map_data['node_names']
+        for u, v in zip(runtime_path, runtime_path[1:]):
+            if (names[u], names[v]) == (source_name, target_name):
+                out["source_node"], out["target_node"] = u, v
+                break
         return out
 
     def _parse_create_on(self, raw, path, diagnostics):
@@ -1675,9 +1614,8 @@ def _parse_json_text(value: Any, path: str, expected_type: Optional[type]) -> An
     return parsed
 
 
-def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float]]:
+def _validate_path_list(path_list: Any) -> None:
     edges = _arr(path_list, "data.pathList")
-    topology: Dict[Tuple[str, str, str], List[float]] = {}
     for i, raw in enumerate(edges):
         edge = _obj(raw, f"data.pathList[{i}]")
         start = _str(edge.get("startPoint"), f"data.pathList[{i}].startPoint")
@@ -1687,27 +1625,10 @@ def _validate_path_list(path_list: Any) -> Dict[Tuple[str, str, str], List[float
         if virtual and start.startswith('SM') and end.startswith('SM') and start != end:
             expected = ("startPoint", "endPoint", "curveLength") + (("groupName",) if 'groupName' in edge else ())
             _exact_keys(edge, expected, f"data.pathList[{i}]")
-            group = None
         else:
             _exact_keys(edge, ("groupName", "startPoint", "endPoint", "curveLength"), f"data.pathList[{i}]")
-            group = _str(group, f"data.pathList[{i}].groupName")
-        length = _finite(edge.get("curveLength"), f"data.pathList[{i}].curveLength", nonnegative=True)
-        topology.setdefault((group, start, end), []).append(length)
-    station_groups: Dict[str, set[str]] = {}
-    for group, start, end in topology:
-        if group is None:
-            continue
-        station_groups.setdefault(start, set()).add(group)
-        station_groups.setdefault(end, set()).add(group)
-    resolved = {}
-    for (group, start, end), lengths in topology.items():
-        if group is None:
-            for station in (start, end):
-                if len(station_groups.get(station, set())) != 1:
-                    raise ContractError(f'elevator endpoint {station} must identify one existing grouped station')
-            group = next(iter(station_groups[start]))
-        resolved.setdefault((group, start, end), []).extend(lengths)
-    return resolved
+            _str(group, f"data.pathList[{i}].groupName")
+        _finite(edge.get("curveLength"), f"data.pathList[{i}].curveLength", nonnegative=True)
 
 
 def _validate_agents(agents_raw: Any) -> Dict[str, Dict[str, Any]]:
@@ -1791,34 +1712,6 @@ def _validate_locked_stations(raw: Any) -> None:
         _str(robot, f"data.lockedStations[{station!r}]")
 
 
-def _resolve_forbidden_group(
-    edge: Mapping[str, Any],
-    topology: Mapping[Tuple[str, str, str], List[float]],
-    path: str,
-) -> str:
-    """Resolve the optional forbidden-edge group from matching topology edges."""
-    start = _str(edge.get("startPoint"), f"{path}.startPoint")
-    end = _str(edge.get("endPoint"), f"{path}.endPoint")
-    raw_group = edge.get("groupName")
-    if raw_group is not None and str(raw_group).strip():
-        group = _str(raw_group, f"{path}.groupName")
-        if (group, start, end) not in topology:
-            raise ContractError(f"forbidden path is not an input topology edge: {group}:{start}->{end}")
-        return group
-
-    candidates = sorted({
-        group for group, source, target in topology
-        if source == start and target == end
-    })
-    if not candidates:
-        raise ContractError(f"forbidden path is not an input topology edge: {start}->{end}")
-    if len(candidates) > 1:
-        raise ContractError(
-            f"{path}.groupName is required because {start}->{end} exists in multiple groups: {candidates}"
-        )
-    return candidates[0]
-
-
 def _validate_forbidden_area(raw: Any) -> None:
     area = _obj(raw, "data.forbiddenArea")
     _exact_keys({"forbiddenPaths": [], **area}, ("forbiddenPoints", "forbiddenPaths"), "data.forbiddenArea")
@@ -1845,11 +1738,7 @@ def _validate_forbidden_area(raw: Any) -> None:
 
 
 def _normalize_forbidden_paths_for_processing(payload: Mapping[str, Any]) -> Dict[str, Any]:
-    """Add an unambiguous groupName for the current core converter.
-
-    Contract v2.0 examples permit forbidden paths with an omitted/null groupName.
-    The existing matrix converter is group-aware and requires it internally.
-    """
+    """Prepare an internal copy with group-specific forbidden paths."""
     value = deepcopy(payload)
     value["data"].setdefault("navTaskQueueMap", {})
     value["data"].setdefault("runningTaskMap", {})
@@ -1859,13 +1748,11 @@ def _normalize_forbidden_paths_for_processing(payload: Mapping[str, Any]) -> Dic
     for area in value["data"]["controlAreas"]:
         if area.get("areaContainPoints") is None:
             area["areaContainPoints"] = "[]"
-    topology = _validate_path_list(value["data"]["pathList"])
-    for i, edge in enumerate(value["data"]["forbiddenArea"].setdefault("forbiddenPaths", [])):
-        edge["groupName"] = _resolve_forbidden_group(
-            edge,
-            topology,
-            f"data.forbiddenArea.forbiddenPaths[{i}]",
-        )
+    area = value["data"]["forbiddenArea"]
+    rules = area.setdefault("forbiddenPaths", [])
+    if rules:
+        edges, _ = _RMSInternalBuilder()._normalize_edges(value["data"]["pathList"])
+        area["forbiddenPaths"] = grouped_forbidden_paths(rules, edges, ContractError)
     return value
 
 
@@ -1999,15 +1886,17 @@ def to_internal_active(
     wire_data = deepcopy(payload["data"])
     data = _normalize_forbidden_paths_for_processing(payload)["data"]
     converter = RMSRealtimeSnapshotConverter(default_speed=default_speed)
-    normalized_edges, node_keys = converter._normalize_edges(data["pathList"])
-    map_data = converter._build_map(normalized_edges, node_keys)
     diagnostics: List[str] = []
+    normalized_edges, node_keys = converter._normalize_edges(data["pathList"], diagnostics)
+    if diagnostics:
+        algorithm_log("[TOPOLOGY] " + " | ".join(diagnostics))
+    map_data = converter._build_map(normalized_edges, node_keys)
     normalized_control_areas = converter._apply_full_control_areas(
         map_data, data["controlAreas"], diagnostics
     )
     converter._apply_forbidden_area(map_data, data["forbiddenArea"], diagnostics)
     robots_data, tasks_data, identity = converter._build_agents_and_tasks(
-        agents=data["agents"], map_data=map_data
+        agents=data["agents"], map_data=map_data, data=data
     )
 
     lookup = map_data["node_id_by_group_and_name"]
@@ -2024,7 +1913,8 @@ def to_internal_active(
         task["priority"] = priority
         agent = next(a for a in data['agents'] if a['robotName'] == robot)
         from optical.rms_execution_timeline import execution_profile
-        profile = execution_profile(data, robot, lookup, group, RMSInputError)
+        profile = execution_profile(data, robot, lookup, group, RMSInputError,
+                                    topology=map_data["station_topology"])
         if data['runningTaskMap'].get(robot):
             _active_start_delay(data, robot, agent['startPoint'], default_speed)
         task['release_time'] = 0.0
@@ -2133,7 +2023,7 @@ def to_internal_realtime(
                     previous = dict(previous, waits={0: dwell}, origin=accepted.arrival_times[0])
         profile = execution_profile(data, robot, result.map_data['node_id_by_group_and_name'], group,
                                     RMSInputError, observed_at=stamp, previous=previous, speed=default_speed,
-                                    plan_epoch=context.get('time_origin_timestamp') or 0.)
+                                    plan_epoch=context.get('time_origin_timestamp') or 0., topology=result.map_data["station_topology"])
         if not profile['path']:
             continue
         # Capture the actual queue split before station reservations advance
@@ -2153,15 +2043,9 @@ def to_internal_realtime(
                 profile['boundary'] = max(int(profile['boundary']), int(candidates[0]))
         nav = list(data['navTaskQueueMap'].get(robot, []) or [])
         if nav:
-            lookup = result.map_data['node_id_by_group_and_name']
-            nav_path = [lookup[(group, nav[0]['startPoint'])]]
-            for step in nav:
-                u = lookup[(group, step['startPoint'])]
-                v = lookup[(group, step['endPoint'])]
-                if int(nav_path[-1]) != int(u):
-                    raise RMSInputError(f'{robot}: unsent queue is not continuous')
-                if u != v:
-                    nav_path.append(v)
+            nodes = result.map_data['station_topology'].walk(group, nav, RMSInputError,
+                                                             profile['path'][nav_start_index])
+            nav_path = [node for i, node in enumerate(nodes) if not i or nodes[i - 1] != node]
             if list(profile['path'][nav_start_index:]) != nav_path:
                 raise RMSInputError(f'{robot}: cannot align unsent queue with execution task order')
             running = list(data['runningTaskMap'].get(robot, []) or [])
@@ -2209,23 +2093,11 @@ def to_internal_realtime(
 def _topology_tables(active_payload: Mapping[str, Any]):
     validate_active_envelope(active_payload)
     data = active_payload["data"]
-    native_lengths = _validate_path_list(data['pathList'])
-    edges, _ = _RMSInternalBuilder()._normalize_edges(data['pathList'])
-    access = _elevator_group_access(edges)
-    edge_lengths: Dict[Tuple[str, str, str], List[float]] = {}
-    for (native_group, start, end), lengths in native_lengths.items():
-        for group, accessible in access.items():
-            if native_group in accessible:
-                edge_lengths[(group, start, end)] = list(lengths)
-    forbidden_points = set(map(str, data["forbiddenArea"]["forbiddenPoints"]))
-    forbidden_edges = set()
-    for i, edge in enumerate(data['forbiddenArea'].get('forbiddenPaths', [])):
-        native_group = _resolve_forbidden_group(edge, native_lengths,
-            f'data.forbiddenArea.forbiddenPaths[{i}]')
-        for group, accessible in access.items():
-            if native_group in accessible:
-                forbidden_edges.add((group, edge['startPoint'], edge['endPoint']))
-    return edge_lengths, forbidden_points, forbidden_edges
+    edges, nodes = _RMSInternalBuilder()._normalize_edges(data['pathList'])
+    area = data['forbiddenArea']
+    rules = grouped_forbidden_paths(area.get('forbiddenPaths', []), edges, ContractError)
+    forbidden = {(r['groupName'], r['startPoint'], r['endPoint']) for r in rules}
+    return DirectedStations(edges, nodes), set(area['forbiddenPoints']), forbidden
 
 
 def _wait_encoding_indices(
@@ -2276,7 +2148,7 @@ def validate_algorithm_results(active_payload: Mapping[str, Any], results: Seque
     expected = set(agents_by_robot) if expected_robot_ids is None else set(expected_robot_ids)
     if not expected or not expected <= set(agents_by_robot) or set(by_robot) != expected:
         raise ContractError("result robot set must equal selected robotIds")
-    edge_lengths, forbidden_points, forbidden_edges = _topology_tables(active_payload)
+    topology, forbidden_points, forbidden_edges = _topology_tables(active_payload)
 
     for robot in expected:
         agent = agents_by_robot[robot]
@@ -2286,31 +2158,31 @@ def validate_algorithm_results(active_payload: Mapping[str, Any], results: Seque
         if not steps:
             raise ContractError(f"{robot}: success pathPlanning must not be empty")
         group = str(agent["groupName"])
-        wait_indices = _wait_encoding_indices(robot, group, steps)
-        if steps[0].get("startPoint") != agent["startPoint"]:
-            raise ContractError(f"{robot}: first startPoint does not match input Agent")
-        if steps[-1].get("endPoint") != agent["endPoint"]:
-            raise ContractError(f"{robot}: last endPoint does not match input Agent")
         for i, raw in enumerate(steps):
             step = _obj(raw, f"result[{robot!r}].pathPlanning[{i}]")
             _exact_keys(step, ("startPoint", "endPoint", "totalCurveLength"), f"result[{robot!r}].pathPlanning[{i}]")
-            start = _str(step.get("startPoint"), f"result[{robot!r}].pathPlanning[{i}].startPoint")
-            end = _str(step.get("endPoint"), f"result[{robot!r}].pathPlanning[{i}].endPoint")
+            for field in ("startPoint", "endPoint"):
+                _str(step.get(field), f"result[{robot!r}].pathPlanning[{i}].{field}")
             _finite(step.get("totalCurveLength"), f"result[{robot!r}].pathPlanning[{i}].totalCurveLength", nonnegative=True)
-            key = (group, start, end)
-            is_wait_step = i in wait_indices
-            if not is_wait_step and key not in edge_lengths:
-                raise OutputSemanticError(
-                    f"{robot}: result edge {group}:{start}->{end} is absent from input topology. "
-                    "If this is an internal wait/self-edge, confirm its wire encoding with RDS before deployment."
-                )
+        if steps[0]['startPoint'] != agent['startPoint'] or steps[-1]['endPoint'] != agent['endPoint']:
+            raise ContractError(f"{robot}: result endpoints do not match input Agent")
+        if any(left['endPoint'] != right['startPoint'] for left, right in zip(steps, steps[1:])):
+            raise ContractError(f"{robot}: pathPlanning is discontinuous")
+        _wait_encoding_indices(robot, group, steps)
+        start_node = topology.boundary(group, agent['startPoint'], data.get('runningTaskMap', {}).get(robot, []),
+                                       data.get('navTaskQueueMap', {}).get(robot, []), OutputSemanticError)
+        if start_node is None:
+            raise OutputSemanticError(f"{robot}: cannot identify the map of the first station")
+        nodes = topology.walk(group, steps, OutputSemanticError, start_node)
+        if nodes[-1] != topology.destination(group, agent['endPoint'], start_node, OutputSemanticError):
+            raise OutputSemanticError(f"{robot}: path terminates on a different map")
+        for u, v in zip(nodes, nodes[1:]):
+            source_group, start = topology.keys[u]
+            end = topology.keys[v][1]
             if start in forbidden_points or end in forbidden_points or (
-                not is_wait_step and key in forbidden_edges
+                u != v and (source_group, start, end) in forbidden_edges
             ):
-                raise ContractError(f"{robot}: result enters forbidden point/edge {group}:{start}->{end}")
-        for left, right in zip(steps, steps[1:]):
-            if left["endPoint"] != right["startPoint"]:
-                raise ContractError(f"{robot}: pathPlanning is discontinuous")
+                raise ContractError(f"{robot}: result enters forbidden point/edge {source_group}:{start}->{end}")
 
 
 def build_results_from_context(active_payload: Mapping[str, Any], context: Mapping[str, Any], robot_ids=None) -> List[Dict[str, Any]]:
@@ -2329,7 +2201,7 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
     timeline = context.get("timeline_engine")
     agv_to_task = context.get("agv_to_task", {}) or {}
     path_results = context.get("path_results", {}) or {}
-    edge_lengths, _, _ = _topology_tables(active_payload)
+    topology = map_data.get('station_topology') or _topology_tables(active_payload)[0]
 
     def station(node: int, fallback_group: str) -> Tuple[str, str]:
         n = int(node)
@@ -2402,8 +2274,6 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
                 )
 
             gu, start = station(int(path[index]), group)
-            if gu != group and map_data['node_id_by_group_and_name'].get((group, start)) != int(path[index]):
-                raise OutputSemanticError(f"{robot}: path uses group {gu}, expected {group}")
             wait_seconds = wait_duration(index)
             if wait_seconds > 1e-9:
                 for length in split_wait_duration(wait_seconds):
@@ -2417,15 +2287,10 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
             if next_index >= len(path):
                 break
             gv, end = station(int(path[next_index]), group)
-            if ((gu != group and map_data['node_id_by_group_and_name'].get((group, start)) != int(path[index]))
-                    or (gv != group and map_data['node_id_by_group_and_name'].get((group, end)) != int(path[next_index]))):
-                raise OutputSemanticError(f"{robot}: path crosses incompatible group: {gu}/{gv}, expected {group}")
-            key = (group, start, end)
-            lengths = edge_lengths.get(key)
+            source, target = topology.native.get((gu, start)), topology.native.get((gv, end))
+            lengths = topology.lengths.get((source, target))
             if not lengths:
-                raise OutputSemanticError(
-                    f"{robot}: internal segment {start}->{end} is not an input topology edge"
-                )
+                raise OutputSemanticError(f"{robot}: {gu}:{start}->{gv}:{end} is not an input topology edge")
             steps.append({
                 "startPoint": start,
                 "endPoint": end,

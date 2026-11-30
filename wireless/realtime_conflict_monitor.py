@@ -2184,15 +2184,14 @@ class RealtimeConflictMonitor:
             # Match retained work by its ordered motion occurrences, not the
             # first appearance of a station (ABA and waits can repeat names).
             group = rms_ctx['group_by_agv_id'][int(agv_id)]
-            lookup = map_data['node_id_by_group_and_name']
             prefix_path = [int(nav_range['start_node'])]
-            for step in nav_range['retained_steps']:
-                u = int(lookup[(group, step['startPoint'])])
-                v = int(lookup[(group, step['endPoint'])])
+            retained = nav_range['retained_steps']
+            nodes = map_data['station_topology'].walk(group, retained, RMSInputError, prefix_path[0])
+            for step, u, v in zip(retained, nodes, nodes[1:]):
                 if prefix_path[-1] != u:
                     raise RMSInputError(f'AGV{agv_id}: retained unsent prefix is not continuous')
                 length = float(step['totalCurveLength'])
-                if not math.isfinite(length) or length <= 0:
+                if not math.isfinite(length) or length < 0 or (length == 0 and (u == v or edge_length(u, v) != 0)):
                     raise RMSInputError(f'AGV{agv_id}: invalid retained unsent segment length')
                 if u != v:
                     edge_length(u, v)

@@ -185,7 +185,7 @@ def remaining_nav_wait_seconds(data, robot, node=None):
 
 
 def execution_profile(data, robot, lookup, group, error_type, *,
-                      observed_at=None, previous=None, speed=1., plan_epoch=0.):
+                      observed_at=None, previous=None, speed=1., plan_epoch=0., topology=None):
     """Build the optical execution prefix and its timing from this snapshot."""
     running = list(data.get('runningTaskMap', {}).get(robot, []) or [])
     queued = list(data.get('navTaskQueueMap', {}).get(robot, []) or [])
@@ -237,8 +237,12 @@ def execution_profile(data, robot, lookup, group, error_type, *,
     path, moves, waits, slots, fixed_waits, fixed_slots = [], {}, {}, {}, {}, {}
     boundary = 0
     wait_steps = []
+    nodes = topology.queue_walk(group, steps, running, error_type) if topology is not None else None
     for i, s in enumerate(steps):
-        a, b = lookup[(group, s['startPoint'])], lookup[(group, s['endPoint'])]
+        if nodes is None:
+            a, b = lookup[(group, s['startPoint'])], lookup[(group, s['endPoint'])]
+        else:
+            a, b = nodes[i], nodes[i + 1]
         if not path:
             path.append(a)
         pos = len(path) - 1
@@ -257,9 +261,11 @@ def execution_profile(data, robot, lookup, group, error_type, *,
         if i < dispatched_count:
             boundary = len(path) - 1
     if not path and running and running[-1]['endPoint'] in held:
-        path = [lookup[(group, running[-1]['endPoint'])]]
-    locks = {lookup[(group, name)] for name, owner in data['lockedStations'].items()
-             if owner == robot and (group, name) in lookup}
+        path = [topology.walk(group, running, error_type)[-1] if topology is not None
+                else lookup[(group, running[-1]['endPoint'])]]
+    lock_nodes = {name: (topology.station_on_path(group, name, path) if topology is not None
+                         else lookup.get((group, name))) for name, owner in data['lockedStations'].items() if owner == robot}
+    locks = {node for node in lock_nodes.values() if node is not None}
     edge = None
     if len(path) >= 2 and locks == set(path[:2]):
         first_move = next(s for s in steps if s['startPoint'] != s['endPoint'])
@@ -298,8 +304,8 @@ def execution_profile(data, robot, lookup, group, error_type, *,
                 edge=edge, locks=locks, inferred_locks=set(), origin=origin, observed_at=observed_at,
                 frame_interval=now - lower, edge_length=float(first_move['totalCurveLength']) if edge else None,
                 wait_steps=wait_steps, head_task=steps[0]['taskId'] if steps else None,
-                held_since=origins, lock_starts={lookup[(group,n)]:t for n,t in origins.items()
-                                                 if (group,n) in lookup}, lock_uncertainty=uncertainty)
+                held_since=origins, lock_starts={lock_nodes[n]: t for n, t in origins.items()
+                                                 if lock_nodes.get(n) is not None}, lock_uncertainty=uncertainty)
 
 
 def boundary_eta(profile, speed):

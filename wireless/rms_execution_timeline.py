@@ -204,7 +204,7 @@ def _reported_motion_fraction(package, current, step):
 
 
 def execution_profile(data, robot, lookup, group, select_status, error_type,
-                      allow_unreported_stationary_task=False):
+                      allow_unreported_stationary_task=False, topology=None):
     """Build timing from status while preserving every dispatched motion.
 
     ``runningTaskMap`` is the immutable controller prefix.  ``taskStatusMap``
@@ -283,8 +283,12 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
 
     path, moves, waits, slots, fixed_waits, fixed_slots = [], {}, {}, {}, {}, {}
     boundary = 0
+    nodes = topology.queue_walk(group, steps, running, error_type) if topology is not None else None
     for i, s in enumerate(steps):
-        a, b = lookup[(group, s['startPoint'])], lookup[(group, s['endPoint'])]
+        if nodes is None:
+            a, b = lookup[(group, s['startPoint'])], lookup[(group, s['endPoint'])]
+        else:
+            a, b = nodes[i], nodes[i + 1]
         if not path:
             path.append(a)
         pos = len(path) - 1
@@ -301,10 +305,12 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
         if i < dispatched_count:
             boundary = len(path) - 1
     if not path and completed_node is not None:
-        path = [completed_node]
+        path = [topology.walk(group, running[:start_index] or running, error_type)[-1] if topology is not None and running
+                else completed_node]
     current_move = current_step is not None
-    locks = {lookup[(group, name)] for name, owner in data['lockedStations'].items()
-             if owner == robot and (group, name) in lookup}
+    lock_nodes = {name: (topology.station_on_path(group, name, path) if topology is not None
+                         else lookup.get((group, name))) for name, owner in data['lockedStations'].items() if owner == robot}
+    locks = {node for node in lock_nodes.values() if node is not None}
     inferred = set()
     if current_move and float(fraction or 0.0) < .3 and path[0] not in locks:
         inferred.add(path[0])
