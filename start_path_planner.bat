@@ -1,5 +1,5 @@
 @echo off
-setlocal
+setlocal DisableDelayedExpansion
 title Path Planner
 set "PLANNER_START=%~dp0start_path_planner.ps1"
 set "PS_EXEC=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"

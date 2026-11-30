@@ -1,3 +1,4 @@
+[CmdletBinding()]
 param(
     [string]$LogFile = '',
     [string]$LogLevel = 'INFO',
@@ -11,7 +12,7 @@ $python = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
 
 try {
     foreach ($path in @($setup, $service) + @(
-        'planner_entry.py', 'wireless\configs\runtime_config.json', 'optical\configs\runtime_config.json' |
+        'planner_entry.py', 'rms_topology.py', 'wireless\configs\runtime_config.json', 'optical\configs\runtime_config.json' |
             ForEach-Object { Join-Path $PSScriptRoot $_ }
     )) {
         if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing startup file: $path" }
