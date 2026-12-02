@@ -1874,6 +1874,41 @@ def _active_start_delay(data, robot, start, speed):
     raise RMSInputError(f'{robot}: requested active start is unreachable in remaining runtime queue')
 
 
+def _protect_elevator_exit(data, robot, profile, names):
+    """Keep the current ride through its queued exit, in traversal order."""
+    boundary = profile['boundary']
+    fsm = int(data.get('robotForElevatorFSMMap', {}).get(robot, 0))
+    if fsm < 3:
+        return
+    path = profile['path']
+    # Once the cabin lock is released and the queue leads away from the lobby,
+    # a later elevator in this queue belongs to a different ride.
+    held = {name for name, owner in data['lockedStations'].items() if owner == robot}
+    lobby = names[path[0]] if path else next(iter(held), '')
+    if lobby.startswith(('WL', 'TL')) and lobby in held:
+        onward = names[path[1]] if len(path) > 1 else None
+        if onward and not onward.startswith('SM') and held <= {lobby, onward}:
+            return
+        if fsm == 5 and held == {lobby}:
+            return
+    if not path:
+        raise RMSInputError(f'{robot}: committed elevator ride has no remaining queue')
+    profile['committed_ride'] = True
+    for i in range(1, len(path)):
+        if names[path[i-1]].startswith('SM') and names[path[i]].startswith(('WL', 'TL')):
+            profile['boundary'] = max(boundary, i)
+            break
+    else:
+        # With no identifiable exit, never invent an onward path from a car.
+        if names[path[-1]].startswith('SM'):
+            raise RMSInputError(f'{robot}: committed elevator exit missing from remaining queue')
+        profile['boundary'] = len(path)-1
+    for i in range(boundary, profile['boundary']):
+        if i in profile['waits']:
+            profile['fixed_waits'][i] = profile['waits'][i]
+            profile['fixed_slots'][i] = profile['slots'][i]
+
+
 def to_internal_active(
     payload: Mapping[str, Any],
     *,
@@ -1917,9 +1952,43 @@ def to_internal_active(
                                     topology=map_data["station_topology"])
         if data['runningTaskMap'].get(robot):
             _active_start_delay(data, robot, agent['startPoint'], default_speed)
+        wire_boundary = profile['boundary']
+        _protect_elevator_exit(data, robot, profile, map_data['node_names'])
+        if profile['boundary'] > wire_boundary:
+            if profile['path'][wire_boundary] != task['start']:
+                raise RMSInputError(f'{robot}: cannot align committed ride with active start')
+            task['start'] = profile['path'][profile['boundary']]
+            expected = profile['path'][wire_boundary:profile['boundary']+1]
+            from optical.rms_execution_timeline import _legacy_wait_padding_indices
+            running = data['runningTaskMap'].get(robot, [])
+            nav = data['navTaskQueueMap'].get(robot, [])
+            sent = {s['taskId'] for s in running}
+            padding = _legacy_wait_padding_indices(running + nav)
+            retained = []
+            position = 0
+            for index, step in enumerate(nav, start=len(running)):
+                if step['taskId'] in sent or index in padding:
+                    continue
+                if step['startPoint'] != map_data['node_names'][expected[position]]:
+                    raise RMSInputError(f'{robot}: discontinuous committed elevator queue')
+                start, end = step['startPoint'], step['endPoint']
+                length = step['totalCurveLength']
+                if start == end:
+                    retained.extend(dict(startPoint=start, endPoint=end, totalCurveLength=t)
+                                    for t in split_wait_duration(length))
+                    continue
+                retained.append(dict(startPoint=start, endPoint=end, totalCurveLength=length))
+                position += 1
+                if end != map_data['node_names'][expected[position]]:
+                    raise RMSInputError(f'{robot}: inconsistent committed elevator queue')
+                if position == len(expected)-1:
+                    break
+            if position != len(expected)-1:
+                raise RMSInputError(f'{robot}: incomplete committed elevator queue')
+            profile['committed_steps'] = retained
         task['release_time'] = 0.0
         task['rms_execution_profile'] = profile
-        execution_prefixes[identity['agv_id_by_robot_name'][robot]] = profile['path'][:profile['boundary'] + 1] if data['runningTaskMap'].get(robot) else []
+        execution_prefixes[identity['agv_id_by_robot_name'][robot]] = profile['path'][:profile['boundary'] + 1] if data['runningTaskMap'].get(robot) or profile.get('committed_steps') else []
         diagnostics.append(f"{robot}: snapshot origin=0; immutable boundary index={profile['boundary']}; inferred source locks={sorted(profile['inferred_locks'])}")
         priorities[str(robot)] = priority
         target_stations[str(robot)] = station_names
@@ -2024,11 +2093,12 @@ def to_internal_realtime(
         profile = execution_profile(data, robot, result.map_data['node_id_by_group_and_name'], group,
                                     RMSInputError, observed_at=stamp, previous=previous, speed=default_speed,
                                     plan_epoch=context.get('time_origin_timestamp') or 0., topology=result.map_data["station_topology"])
-        if not profile['path']:
-            continue
         # Capture the actual queue split before station reservations advance
         # the internal solver boundary. A reserved station is not a sent task.
         nav_start_index = int(profile['boundary'])
+        _protect_elevator_exit(data, robot, profile, result.map_data['node_names'])
+        if not profile['path']:
+            continue
         # The converter has already combined the dispatched prefix with the
         # station-lock boundary.  Carry that boundary into the timing profile
         # instead of letting taskStatusMap reduce it to the current edge.
@@ -2262,6 +2332,8 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
         index = max(0, len(prefix) - 1)
         if prefix and path[:len(prefix)] != prefix:
             raise OutputSemanticError(f'{robot}: dispatched prefix changed')
+        execution = getattr(timeline, 'rms_execution_profiles', {}).get(int(agv_id), {})
+        steps.extend(execution.get('committed_steps', ()))
         while index < len(path):
             run_end = index
             while run_end + 1 < len(path) and int(path[run_end + 1]) == int(path[index]):

@@ -2267,7 +2267,7 @@ class RealtimeConflictMonitor:
         status: str = "success",
         info: Optional[str] = None,
         output_timeline=None,
-    ) -> Optional[int]:
+    ) -> Tuple[Optional[int], Optional[str]]:
         """2.3.5 final callback for the acknowledged realtime planning session.
 
         Only fires when RDS is configured and callbacks are enabled; failures
@@ -2280,7 +2280,7 @@ class RealtimeConflictMonitor:
                 ok=False,
                 reason="RDS 回调被禁用或未配置",
             )
-            return None
+            return None, None
         try:
             results = []
             if status == "success":
@@ -2344,19 +2344,20 @@ class RealtimeConflictMonitor:
                 f"2.3.5 replan callback sent: agv={sorted({int(a) for a in agv_ids})} "
                 f"http={response['httpStatus']}"
             )
-            if status == 'success':
+            acknowledged = response['payload']['status']
+            if acknowledged == 'success':
                 ids = set(agv_ids)
                 context = self.source_map_data['rms_context']
                 context['deferred_region_waits'] = (
                     [record for record in context.get('deferred_region_waits', []) if record['agv'] not in ids]
                     + [record for record in getattr(self, '_calculated_resource_waits', []) if record['agv'] in ids])
-            return response["httpStatus"]
+            return response["httpStatus"], acknowledged
         except Exception as exc:
             trace_step(
                 "← 2.3.5 应答", ok=False, error=f"{type(exc).__name__}: {exc}"
             )
             diagnostics.append(f"2.3.5 replan callback failed (non-fatal): {exc}")
-            return None
+            return None, None
 
     def _replan_key_data(self, payload: dict, agv_ids) -> Dict[str, Any]:
         """Return the four agreed inputs used to reconfirm calculated robotIds."""
@@ -2767,7 +2768,7 @@ class RealtimeConflictMonitor:
                 self._commit_replanned_timelines(timeline, execution_start_by_agv, pending['agv_ids'])
                 self.timeline_engine = timeline
                 selected_timeline = timeline
-                callback_http = self._send_internal_replan_callback(
+                callback_http, acknowledged = self._send_internal_replan_callback(
                     realtime_input, pending['agv_ids'], pending['robot_ids'], boundaries,
                     task_id=pending['task_id'],
                     processing_time=f"{int(round((time.time() - float(received_at)) * 1000))}ms",
@@ -2777,6 +2778,12 @@ class RealtimeConflictMonitor:
                 if callback_http is not None and 200 <= callback_http < 300:
                     self._frozen_snapshot_scope = None
                     self._snapshot_not_before = time.time()
+                if acknowledged != 'success':
+                    self._restore_replan_commit_state(original_commit_state)
+                    self.timeline_engine = original_timeline_engine
+                    selected_timeline = None
+                    decision = 'REPLAN_FAILED'
+                    needs_replan = True
                 replan_callback_records.append({
                     "phase": pending['phase'], "task_id": pending['task_id'],
                     "agv_ids": list(pending['agv_ids']), "http_status": callback_http,
@@ -2880,7 +2887,7 @@ class RealtimeConflictMonitor:
             failure_callback_http = None
             if pending is not None:
                 formal_started = True
-                failure_callback_http = self._send_internal_replan_callback(
+                failure_callback_http, _ = self._send_internal_replan_callback(
                     realtime_input, pending['agv_ids'], pending['robot_ids'], {},
                     task_id=pending['task_id'], processing_time=f"{int(round((time.time() - float(received_at)) * 1000))}ms",
                     diagnostics=diagnostics, status="failed",

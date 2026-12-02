@@ -1123,8 +1123,7 @@ class AGVReplanner:
             low_agv_state, int(action_node), low_original_path
         )
         conflict_start = self._conflict_start_time(conflict)
-        ready_time = self.timeline_engine.low_ready_time_from_state(low_agv_state) if self.timeline_engine is not None else 0.0
-        action_leave_time = float(conflict_start) + max(0.0, float(ready_time))
+        action_leave_time = self.timeline_engine.local_yield_departure(low_agv_state, conflict_start)
         speed = float(getattr(low_agv_state, "speed", 1.0) or 1.0)
 
         best_node, best_cost = None, float("inf")
@@ -1595,7 +1594,7 @@ class AGVReplanner:
         low_ready = self.timeline_engine.low_ready_time_from_state(st_low) if self.timeline_engine is not None else 0.0
         low_action_start = t_conf + float(low_ready)
 
-        if int(action_node) not in overlap_nodes:
+        if int(action_node) not in overlap_nodes and not (conflict and conflict.time_info.get("terminal_head_on")):
             high_clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
             if high_clear is None:
                 high_clear = t_conf
@@ -1782,7 +1781,8 @@ class AGVReplanner:
 
         high_path = high_agv.path if high_agv is not None else []
         # A clear action node already yields the passage; try waiting before moving away.
-        if high_agv is not None and conflict is not None and self._can_actively_yield(s.agv_id):
+        if (high_agv is not None and conflict is not None and not conflict.time_info.get("terminal_head_on")
+                and self._can_actively_yield(s.agv_id)):
             high_ref = self._extract_conflict_path_index(conflict, high_agv.agv_id)
             future_nodes = self._high_priority_future_nodes_by_time(
                 high_path, high_agv.agv_id, conflict, high_ref)
@@ -1908,7 +1908,7 @@ class AGVReplanner:
 
         # 若需要“高优先级通过后再恢复”，则补充等待窗口
         if require_high_pass_yield_before_resume and high_agv is not None and conflict is not None:
-            low_ready = self.timeline_engine.low_ready_time_from_state(st_low) if self.timeline_engine is not None else 0.0
+            departure = self.timeline_engine.local_yield_departure(st_low, self._conflict_start_time(conflict))
             ws, we, ra, _, _ = self.timeline_engine.calc_wait_until_high_pass_yield_or_action(
                 conflict_time_info=conflict.time_info,
                 high_agv_id=high_agv.agv_id,
@@ -1917,8 +1917,10 @@ class AGVReplanner:
                 low_speed=st_low.speed,
                 safety_interval=self.safety_interval,
                 strict_action_node=strict_action_node_pass,
-                low_ready_time=low_ready
+                action_departure=departure
             )
+            if departure < self._conflict_start_time(conflict):
+                res.effective_time = departure
             res.wait_start_time = ws
             res.wait_end_time = we
             res.resume_action_time = ra
@@ -1938,9 +1940,23 @@ class AGVReplanner:
             st_low: AGVStateAtTime
     ) -> ReplanResult:
         conflict_node = int(c.time_info.get("node_index", -1))
+        if c.time_info.get("terminal_head_on"):
+            boundary = self.timeline_engine.rms_replan_start_indices.get(low_agv.agv_id, 0)
+            if self.resources.contains(low_agv.path[boundary:], high_agv.path[-1]):
+                from wireless.terminal_occupancy import disjoint_terminal_detour
+                index = self._extract_conflict_path_index(c, low_agv.agv_id)
+                # The through vehicle leaves the station along the opposing edge;
+                # the destination vehicle enters it along that edge.
+                entry = min(index, len(low_agv.path) - 2)
+                detour = disjoint_terminal_detour(
+                    self, low_agv.agv_id, high_agv.agv_id, {low_agv.agv_id: low_agv}, c,
+                    opposing_edge=low_agv.path[entry:entry + 2])
+                if detour is not None:
+                    return detour
         # Wait before entering the shared route when the issued prefix permits it.
         timeline = self.timeline_engine.timelines.get(low_agv.agv_id)
-        if conflict_node >= 0 and timeline is not None and self._can_actively_yield(low_agv.agv_id):
+        if (conflict_node >= 0 and timeline is not None and not c.time_info.get("terminal_head_on")
+                and self._can_actively_yield(low_agv.agv_id)):
             boundary = int(self.timeline_engine.rms_replan_start_indices.get(low_agv.agv_id, 0))
             conflict_index = self._extract_conflict_path_index(c, low_agv.agv_id)
             action_index = st_low.path_index + int(st_low.current_position_type == "edge")
@@ -2015,6 +2031,9 @@ class AGVReplanner:
         except Exception:
             conflict_node = None
 
+        if conflict.time_info.get('terminal_crossing'):
+            return self._crossing_wait(conflict, original_states[low_id], high_id, low_at, action_node)
+
         # 端点交叉仍可能包含连续反向重合段。动作点位于该段内时，
         # 普通等待无法释放通道，复用现有局部避让及rollback链路；
         # 动作点位于该段外时继续沿用交叉冲突等待语义。
@@ -2079,7 +2098,9 @@ class AGVReplanner:
             # 后退仍失败时不能降级等待，否则后退策略失去意义；直接返回 failed。
             return rr
 
-        # ===== 其余情况：等待 =====
+        return self._crossing_wait(conflict, original_states[low_id], high_id, low_at, action_node)
+
+    def _crossing_wait(self, conflict, low_state, high_id, low_at, action_node):
         low_ready = self.timeline_engine.low_ready_time_from_state(low_at)
         ws, we = self.timeline_engine.wait_window_by_conflict_info(
             conflict_time_info=conflict.time_info,
@@ -2087,14 +2108,34 @@ class AGVReplanner:
             low_ready_time=low_ready,
             safety_interval=self.safety_interval
         )
+        occurrence = self._action_occurrence(low_at)
+        if (conflict.time_info.get('terminal_crossing')
+                and self.resources.key(action_node) == self.resources.key(conflict.time_info['node_index'])):
+            # A wait on the goal itself blocks the through vehicle.
+            aid = low_state.agv_id
+            timeline = self.timeline_engine.timelines[aid]
+            boundary = self.timeline_engine.rms_replan_start_indices.get(aid, 0)
+            occupied = {self.resources.key(n) for other_id, other in self.timeline_engine.timelines.items()
+                        if other_id != aid for n in other.path}
+            hold = next((i for i in range(len(timeline.path) - 2, boundary - 1, -1)
+                         if self.resources.key(timeline.path[i]) not in occupied
+                         and not self.node_to_control_region.get(timeline.path[i], 0)), None)
+            if hold is None:
+                return self._mk_result(agv_id=aid, priority='low', strategy='wait', status='failed',
+                                       feasible=False, reason='terminal crossing: no adjustable wait before goal')
+            action_node = timeline.path[hold]
+            occurrence = self._occurrence_at_index(timeline.path, hold)
+            ws = float(timeline.leave_times[hold])
+            _, we = self.timeline_engine.wait_window_by_conflict_info(
+                conflict.time_info, high_id, 0.0, self.safety_interval)
         return self.generate_wait_plan(
-            s=original_states[low_id],
+            s=low_state,
             priority="low",
             action_node=action_node,
             start_t=ws,
             end_t=we,
             reason="cross: action_node非冲突节点，到action_node后等待",
-            action_occurrence=self._action_occurrence(low_at)
+            action_occurrence=occurrence
         )
     #禁区
     def handle_forbidden_zone_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState]) -> ReplanResult:
@@ -2731,6 +2772,7 @@ class AGVReplanner:
         # Let the adjustable destination-bound AGV yield before it occupies it.
         if (fixed_high_id is None
                 and conflict.type in (ConflictType.NODE_CROSSING, ConflictType.NODE_OPPOSITE)
+                and not conflict.time_info.get("terminal_head_on")
                 and not elevator_locked and not rollback_locked and not region_reversed
                 and self._can_actively_yield(high_id)
                 and self.resources.key(self.get_action_node(low_at)) == self.resources.key(states[high_id].path[-1])):

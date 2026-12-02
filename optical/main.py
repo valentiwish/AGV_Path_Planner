@@ -145,8 +145,17 @@ def main(
             replanner.task_specs[agv_id] = task
             speed = float(robot.get("speed", 1.0))
 
+            execution = task.get('rms_execution_profile')
+            ride_tail = (execution['path'][execution['boundary']:]
+                         if execution and execution.get('committed_ride') else [])
             try:
-                if task['start'] == task['goal'] and not task.get('waypoints'):
+                if (ride_tail and not task.get('waypoints') and ride_tail[-1] == task['goal']
+                        and all(planner.is_node_enabled_by_index(n) for n in ride_tail[1:])
+                        and all(planner.is_edge_enabled(a,b) for a,b in zip(ride_tail,ride_tail[1:]))):
+                    path = ride_tail
+                    cost = sum(float(map_data['distance'][a,b]) for a,b in zip(path,path[1:]))
+                    explored = 0
+                elif task['start'] == task['goal'] and not task.get('waypoints'):
                     path, cost, explored = [task['start']], 0.0, 0
                 else:
                     from optical.rms_execution_timeline import find_path_avoiding_idle_regions
@@ -163,7 +172,6 @@ def main(
                 print(f"[WARN] AGV {agv_id} 任务 {task_id} 规划失败: {e}")
                 continue
 
-            execution = task.get('rms_execution_profile')
             if execution is not None:
                 prefix = map_data['rms_context']['active_execution_prefixes'].get(agv_id, [])
                 path = list(prefix[:-1]) + list(path)

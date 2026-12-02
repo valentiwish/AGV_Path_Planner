@@ -1144,6 +1144,20 @@ class TimelineEngine:
             return 0.0
         return max(0.0, et * (1.0 - p))
 
+    def local_yield_departure(self, state: AGVStateAtTime, conflict_time: float) -> float:
+        """An unissued wait on this visit can be interrupted at its executable boundary."""
+        planned = conflict_time + self.low_ready_time_from_state(state)
+        agv = state.agv_id
+        index = state.path_index + int(state.current_position_type == "edge")
+        if index < self.rms_replan_start_indices.get(agv, 0):
+            return planned
+        route = self.timelines[agv]
+        visit = self._build_occ_list(route.path)[index]
+        if self._agv_extra_stay_acc_occ.get(agv, {}).get(visit, 0.0) <= 0.0:
+            return planned
+        fixed = self.rms_execution_profiles.get(agv, {}).get("fixed_waits", {})
+        return route.arrival_times[index] + fixed.get(index, route.node_stay_time)
+
     def wait_window_by_conflict_info(
         self,
         conflict_time_info: Dict[str, Any],
@@ -1222,7 +1236,8 @@ class TimelineEngine:
             low_speed: float,
             safety_interval: float,
             strict_action_node: bool = False,
-            low_ready_time: float = 0.0
+            low_ready_time: float = 0.0,
+            action_departure: Optional[float] = None
     ) -> Tuple[float, float, float, float, float]:
         """
         返回:
@@ -1243,7 +1258,8 @@ class TimelineEngine:
         go_time = self.move_time(action_node, yield_node, low_speed)
         if not np.isfinite(go_time):
             go_time = 0.0
-        low_go_yield_end = t_conf + low_ready + go_time
+        departure = t_conf + low_ready if action_departure is None else action_departure
+        low_go_yield_end = departure + go_time
 
         # 1) 优先：high 在 action_node 的占用窗口结束时刻
         high_pass_action_time = None
@@ -1640,7 +1656,11 @@ class TimelineEngine:
                 anchor_occurrence = self._build_occ_list(old_path)[active_action_idx][1]
                 effective_time = float(tl.arrival_times[active_action_idx])
                 conflict_start = self._rr_get(r, "conflict_start", None)
-                if conflict_start is not None:
+                maneuver_start = self._rr_get(r, "effective_time", None)
+                if (maneuver_start is not None and self._rr_get(r, "requested_strategy") == "reroute"
+                        and self._rr_get(r, "yield_node") is not None):
+                    effective_time = max(effective_time, float(maneuver_start))
+                elif conflict_start is not None:
                     try:
                         conflict_time = float(conflict_start)
                         state_at_conflict = self.locate_agv_at_time(agv_id, conflict_time)
