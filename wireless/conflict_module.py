@@ -74,6 +74,7 @@ class ConflictDetector:
         self.total_positions = self.rows * self.cols
         self.occupy_ahead = occupy_ahead
         self.timeline_engine = timeline_engine or TimelineEngine(map_data, occupy_ahead=occupy_ahead)
+        self.resources = self.timeline_engine.resources
 
         self.reachable = map_data.get('reachable', np.ones((self.total_positions, self.total_positions), dtype=int))
         self.distance = map_data.get('distance', np.ones((self.total_positions, self.total_positions)))
@@ -582,6 +583,10 @@ class ConflictDetector:
 
         region_occupy_merged = self._merge_region_time_windows(agv_infos, all_agv_node_windows)
 
+        if self.resources.aliases:
+            node_occupy_windows = self.resources.merge_windows(node_occupy_windows, self.resources.key)
+            edge_occupy_windows = self.resources.merge_windows(edge_occupy_windows, self.resources.edge)
+
         current_signatures = self._timeline_signatures(agv_infos)
         detection_context = self._detection_context(
             agv_infos=agv_infos,
@@ -816,7 +821,7 @@ class ConflictDetector:
         changed_infos = [
             info for info in agv_infos if int(info["id"]) in changed_agv_ids
         ]
-        agv_paths = {int(info["id"]): info["path"] for info in agv_infos}
+        agv_paths = {int(info["id"]): self.resources.path(info["path"]) for info in agv_infos}
         conflicts = []
         self._suppressed_conflicts.clear()
 
@@ -843,7 +848,7 @@ class ConflictDetector:
 
         affected_nodes = set()
         for agv_id in changed_agv_ids:
-            affected_nodes.update(all_agv_node_windows.get(agv_id, {}).keys())
+            affected_nodes.update(map(self.resources.key, all_agv_node_windows.get(agv_id, {})))
         node_subset = {
             node: windows
             for node, windows in node_occupy_windows.items()
@@ -859,7 +864,8 @@ class ConflictDetector:
         affected_edges = set()
         for agv_id in changed_agv_ids:
             for edge_id in self.timeline_engine.get_agv_edge_windows(agv_id):
-                affected_edges.add(str(edge_id))
+                edge_id = self.resources.edge(str(edge_id))
+                affected_edges.add(edge_id)
                 try:
                     u, v = map(int, str(edge_id).split("-"))
                     affected_edges.add(f"{v}-{u}")
@@ -1054,7 +1060,7 @@ class ConflictDetector:
                 control_region_ids=control_region_ids
             ))
 
-        agv_paths = {info['id']: info['path'] for info in agv_infos}
+        agv_paths = {info['id']: self.resources.path(info['path']) for info in agv_infos}
         conflicts.extend(self._detect_node_conflicts_first_only(
             node_occupy_windows=node_occupy_windows,
             agv_paths=agv_paths,
@@ -1139,7 +1145,8 @@ class ConflictDetector:
         detected_pairs = set()
 
         for node_index, windows in node_occupy_windows.items():
-            chronological = self.timeline_engine.get_node_chronological_windows(node_index)
+            chronological = (sorted(windows, key=lambda w: w.start) if self.resources.aliases
+                             else self.timeline_engine.get_node_chronological_windows(node_index))
             for i, candidate_indices in self._overlap_groups(windows, chronological):
                 for j in candidate_indices:
                     w1, w2 = windows[i], windows[j]
@@ -1368,7 +1375,8 @@ class ConflictDetector:
         # 同向边占用
         for edge_id, windows in edge_occupy_windows.items():
             u, v = map(int, edge_id.split('-'))
-            chronological = self.timeline_engine.get_edge_chronological_windows(edge_id)
+            chronological = (sorted(windows, key=lambda w: w.start) if self.resources.aliases
+                             else self.timeline_engine.get_edge_chronological_windows(edge_id))
             for i, candidate_indices in self._overlap_groups(windows, chronological):
                 for j in candidate_indices:
                     w1, w2 = windows[i], windows[j]
@@ -1434,8 +1442,8 @@ class ConflictDetector:
             overlap_groups = self._cross_overlap_groups(
                 windows_uv,
                 windows_vu,
-                self.timeline_engine.get_edge_chronological_windows(edge_id),
-                self.timeline_engine.get_edge_chronological_windows(rev_id),
+                sorted(windows_uv, key=lambda w: w.start) if self.resources.aliases else self.timeline_engine.get_edge_chronological_windows(edge_id),
+                sorted(windows_vu, key=lambda w: w.start) if self.resources.aliases else self.timeline_engine.get_edge_chronological_windows(rev_id),
             )
             for i, candidate_indices in overlap_groups:
                 for j in candidate_indices:

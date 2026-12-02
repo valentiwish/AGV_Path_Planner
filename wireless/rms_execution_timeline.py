@@ -457,10 +457,10 @@ def idle_resource_conflicts(tl, states, md, handled=()):
     for point, owner in context.get('parked_locks', {}).items():
         if context['running_task_map'].get(owner) or context['nav_task_queue_map'].get(owner):
             continue
-        node = next((value for (_, name), value in md['node_id_by_group_and_name'].items()
-                     if name == point), None)
-        if node is not None and node not in covered:
-            resources.append((ConflictType.NODE_CROSSING, str(node), {node}, owner,
+        nodes = set(md['node_ids_by_name'].get(point, ())) - covered
+        if nodes:
+            node = min(nodes)
+            resources.append((ConflictType.NODE_CROSSING, str(node), nodes, owner,
                               origin + UNKNOWN_BUSINESS_STOP_WAIT, True, {'node_index': node}))
     for kind, location, nodes, owner, release, unknown, info in resources:
         for aid, timeline in tl.timelines.items():
@@ -576,10 +576,9 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
                         and not previous_data['navTaskQueueMap'].get(owner)})
     for point,owner in watched.items():
         if previous_locks.get(point)==owner and point not in station_locks:
-            node=md['node_id_by_group_and_name'].get(next((key for key in md['node_id_by_group_and_name'] if key[1]==point),None))
-            if node is not None:
-                for aid,t in tl.timelines.items():
-                    if any(w.end>origin for w in t.node_windows.get(node,[])):
+            for node in md['node_ids_by_name'].get(point, ()):
+                for aid, t in tl.timelines.items():
+                    if any(w.end > origin for w in t.node_windows.get(node, ())):
                         triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,[aid],str(node),1,
                                                        {'node_index':node,'conflict_start':origin},'STATION_RELEASED'))
     # A moving owner can release a resource while an old avoidance wait still
@@ -617,12 +616,16 @@ def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits
                     and roles[owner]['end']==point)
         parked=(c.get('parked_locks',{}).get(point)==owner and idle_owner(owner))
         if not known_stop and not parked:continue
-        node=md['node_id_by_group_and_name'].get(next((key for key in md['node_id_by_group_and_name'] if key[1]==point),None));owner_id=robot_id_for_name(owner)
-        ot=tl.timelines.get(owner_id)
-        if ot and ot.path[-1]!=node:continue
-        for aid,t in tl.timelines.items():
-            if aid==owner_id:continue
-            w=next((w for w in t.node_windows.get(node,[]) if w.end>origin),None)
+        owner_id = robot_id_for_name(owner)
+        ot = tl.timelines.get(owner_id)
+        if ot and md['node_names'][ot.path[-1]] != point:
+            continue
+        for aid, t in tl.timelines.items():
+            if aid == owner_id:
+                continue
+            hits = ((w, node) for node in md['node_ids_by_name'].get(point, ())
+                    for w in t.node_windows.get(node, ()) if w.end > origin)
+            w, node = min(hits, key=lambda visit: visit[0].start, default=(None, None))
             was_moving = bool(previous_data and (
                 previous_data['runningTaskMap'].get(owner)
                 or previous_data['navTaskQueueMap'].get(owner)))

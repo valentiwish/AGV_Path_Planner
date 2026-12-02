@@ -20,11 +20,10 @@ def disjoint_terminal_detour(replanner, passer, owner, states):
         return None
     context = engine.map_data['rms_context']
     owner_name = context['robot_name_by_agv_id'][owner]
-    blocked = set(engine.timelines[owner].path)
-    owner_group = context['group_by_agv_id'][owner]
-    blocked.update(engine.map_data['node_id_by_group_and_name'][(owner_group, name)]
-                   for name, locked_owner in context['locked_stations'].items()
-                   if locked_owner == owner_name)
+    blocked = replanner.resources.expand(engine.timelines[owner].path)
+    for name, locked_owner in context['locked_stations'].items():
+        if locked_owner == owner_name:
+            blocked.update(engine.map_data['node_ids_by_name'].get(name, ()))
     if timeline.path[boundary] in blocked or states[passer].path[-1] in blocked:
         return None
     search_map = dict(engine.map_data, node_enabled=engine.map_data['node_enabled'].copy())
@@ -49,12 +48,13 @@ def retain_safe_terminal_waits(conflicts, engine):
     from optical.conflict_module import ConflictType
     from optical.rms_execution_timeline import REGION_REPLAN_LEAD
     context = engine.map_data['rms_context']
+    resources = engine.resources
     deferred = set()
     for conflict in conflicts:
         if conflict.type != ConflictType.NODE_TERMINAL_OCCUPANCY:
             continue
         node = conflict.time_info['node_index']
-        owners = [aid for aid in conflict.agv_ids if engine.timelines[aid].path[-1] == node]
+        owners = [aid for aid in conflict.agv_ids if resources.key(engine.timelines[aid].path[-1]) == resources.key(node)]
         if len(owners) != 1:
             continue
         owner = owners[0]
@@ -67,7 +67,7 @@ def retain_safe_terminal_waits(conflicts, engine):
         profile = engine.rms_execution_profiles.get(passer, {})
         wait = profile.get('waits', {}).get(boundary, 0.)
         point = engine.timelines[passer].path[boundary]
-        if wait > REGION_REPLAN_LEAD and point not in engine.timelines[owner].path:
+        if wait > REGION_REPLAN_LEAD and resources.key(point) not in resources.path(engine.timelines[owner].path):
             deferred.add((passer, owner, boundary))
     retained = []
     traffic = (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING,
@@ -110,7 +110,8 @@ def handle_terminal_wait(replanner, conflict, states):
     from optical.conflict_module import ConflictType
     node = int(conflict.time_info['node_index'])
     engine = replanner.timeline_engine
-    owners = [aid for aid in conflict.agv_ids if engine.timelines[aid].path[-1] == node]
+    resources = replanner.resources
+    owners = [aid for aid in conflict.agv_ids if resources.key(engine.timelines[aid].path[-1]) == resources.key(node)]
     if len(owners) != 1:
         raise RuntimeError('terminal occupancy requires one destination owner')
     owner = owners[0]
@@ -128,7 +129,7 @@ def handle_terminal_wait(replanner, conflict, states):
     conflict_index = replanner._extract_conflict_path_index(conflict, passer)
     others = [tl for aid, tl in engine.timelines.items() if aid != passer]
     safe = [i for i in range(boundary, conflict_index or 0)
-            if all(timeline.path[i] not in other.path for other in others)]
+            if all(resources.key(timeline.path[i]) not in resources.path(other.path) for other in others)]
     if not safe:
         # Existing traffic rules must first get the robot out of the shared lane.
         original = copy(conflict)
@@ -167,7 +168,8 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time):
         route = through.path[boundaries.get(passer, 0):]
         owner_name = context.get('robot_name_by_agv_id', {}).get(owner)
         locks = context.get('locked_stations', {})
-        if (goal not in route[:-1] or route[-1] in owned.path[boundary:]
+        resources = replanner.resources
+        if (resources.key(goal) not in resources.path(route[:-1]) or resources.key(route[-1]) in resources.path(owned.path[boundary:])
                 or start == goal or not replanner._can_actively_yield(owner)
                 or states[owner].task_priority != states[passer].task_priority
                 or context.get('business_roles', {}).get(owner_name, {}).get('role') == 'intermediate'
@@ -175,24 +177,24 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time):
             continue
         # The destination blocks this common approach. Opposing approaches
         # already have their own terminal detour and conflict strategies.
-        if not any(a == owned.path[-2] and b == goal for a,b in zip(route,route[1:])):
+        if not any(resources.key(a) == resources.key(owned.path[-2]) and resources.key(b) == resources.key(goal) for a,b in zip(route,route[1:])):
             continue
-        clear = max(through.unlock_times[i] for i,n in enumerate(through.path) if n == goal)
+        clear = max(through.unlock_times[i] for i,n in enumerate(through.path) if resources.key(n) == resources.key(goal))
         if owned.arrival_times[-1] >= clear + replanner.safety_interval:
             continue
         # A feasible bypass leaves the decision to the normal conflict strategies.
         md = dict(engine.map_data, node_enabled=engine.map_data['node_enabled'].copy())
-        md['node_enabled'].flat[goal] = 0
+        for alias in resources.aliases.get(goal, (goal,)):
+            md['node_enabled'].flat[alias] = 0
         try:
             AStarPlanner(md).find_path_for_task(dict(replanner.task_specs[passer], start=route[0]))
             continue
         except NoPathError:
             pass
-        shared = set(through.path)
+        shared = resources.expand(through.path)
         # Search reversible edges up to the first available off-route station.
         # Exclude other vehicles' locks and the through vehicle's committed path.
-        protected = set(through.path[:boundaries.get(passer, 0) + 1])
-        protected.add(goal)
+        protected = resources.expand([*through.path[:boundaries.get(passer, 0) + 1], goal])
         queue = [(0., start)]
         parent = {start: None}
         costs = {start: 0.}

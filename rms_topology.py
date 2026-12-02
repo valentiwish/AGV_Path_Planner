@@ -179,3 +179,47 @@ def grouped_forbidden_paths(rules, edges, error_type):
             raise error_type(f"forbidden path is not an input topology edge: {group}:{start}->{end}")
     return result
 
+
+
+class StationResources:
+    """Physical occupancy uses station names. Motion always uses native map IDs."""
+
+    def __init__(self, map_data):
+        self.representatives = {}
+        self.aliases = {}
+        for ids in map_data.get('node_ids_by_name', {}).values():
+            if len(ids) > 1:
+                nodes = tuple(sorted(set(ids)))
+                for node in nodes:
+                    self.representatives[node] = nodes[0]
+                    self.aliases[node] = nodes
+
+    def key(self, node):
+        return self.representatives.get(node, node)
+
+    def path(self, path):
+        return [self.key(node) for node in path] if self.aliases else path
+
+    def expand(self, nodes):
+        return {alias for node in nodes for alias in self.aliases.get(node, (node,))}
+
+    def windows_at(self, windows, node):
+        if node not in self.aliases:
+            return windows.get(node, ())
+        return [w for alias in self.aliases[node] for w in windows.get(alias, ())]
+
+    def contains(self, path, node):
+        if node not in self.aliases:
+            return node in path
+        return any(candidate in self.aliases[node] for candidate in path)
+
+    def edge(self, edge):
+        u, v = map(int, edge.split('-'))
+        return f'{self.key(u)}-{self.key(v)}'
+
+    def merge_windows(self, windows, key):
+        merged = defaultdict(list)
+        for resource, visits in windows.items():
+            merged[key(resource)].extend(visits)
+        return merged
+

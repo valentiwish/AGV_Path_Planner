@@ -70,6 +70,7 @@ class AGVReplanner:
         self.safety_interval = safety_interval
         self.node_stay_time = node_stay_time
         self.timeline_engine = timeline_engine or TimelineEngine(map_data, occupy_ahead=2)
+        self.resources = self.timeline_engine.resources
         self.planner = AStarPlanner(map_data)
 
         # 只读映射注入（由外部统一构建）
@@ -536,10 +537,10 @@ class AGVReplanner:
 
         # Establish the fixed order before applying the existing conflict rules.
         fixed_order = (a1_id, a2_id) if a1_id < a2_id else (a2_id, a1_id)
-        if priority1 == priority2 and s1.path[-1] != s2.path[-1]:
+        if priority1 == priority2 and self.resources.key(s1.path[-1]) != self.resources.key(s2.path[-1]):
             boundaries = self.timeline_engine.rms_replan_start_indices
-            passes1 = s2.path[-1] in s1.path[boundaries.get(a1_id, 0):]
-            passes2 = s1.path[-1] in s2.path[boundaries.get(a2_id, 0):]
+            passes1 = self.resources.key(s2.path[-1]) in self.resources.path(s1.path[boundaries.get(a1_id, 0):])
+            passes2 = self.resources.key(s1.path[-1]) in self.resources.path(s2.path[boundaries.get(a2_id, 0):])
             if passes1 != passes2:
                 fixed_order = (a1_id, a2_id) if passes1 else (a2_id, a1_id)
         fixed_states = (s1_at, s2_at) if fixed_order[0] == a1_id else (s2_at, s1_at)
@@ -739,8 +740,8 @@ class AGVReplanner:
         然后优先选择包含本次冲突 path_index / edge_index 的段；若缺少 index，
         则选择包含 action_node 的最长反向重合段。
         """
-        low = [int(x) for x in (low_path or [])]
-        high = [int(x) for x in (high_path or [])]
+        low = self.resources.path(low_path or [])
+        high = self.resources.path(high_path or [])
         if not low or not high:
             return set()
 
@@ -783,7 +784,7 @@ class AGVReplanner:
         def _contains_action(c):
             if action_node is None:
                 return False
-            return int(action_node) in c[4]
+            return self.resources.key(action_node) in c[4]
 
         # 优先选择同时包含本次低/高 AGV 冲突位置的重合段
         ranked = []
@@ -803,7 +804,7 @@ class AGVReplanner:
         # 如果完全没有参考命中，避免误把整条路径公共点都当作本次重合段。
         if best_score < 2:
             return set()
-        return set(best[4])
+        return {n for n in low_path if self.resources.key(n) in best[4]}
 
 
     def _conflict_start_time(self, conflict: Optional[ConflictDetail]) -> float:
@@ -842,12 +843,12 @@ class AGVReplanner:
         if not high:
             return set()
         if high_ref_idx is None:
-            return set(high)
+            return self.resources.expand(high)
         try:
             idx = max(0, min(int(high_ref_idx), len(high) - 1))
         except Exception:
-            return set(high)
-        return set(high[idx:])
+            return self.resources.expand(high)
+        return self.resources.expand(high[idx:])
 
     def _high_priority_future_nodes_by_time(
             self,
@@ -868,7 +869,7 @@ class AGVReplanner:
             if st.current_position_type == "edge":
                 idx += 1
             idx = max(0, min(idx, len(high) - 1))
-            return set(high[idx:])
+            return self.resources.expand(high[idx:])
         except Exception:
             return self._high_priority_future_nodes(high, fallback_ref_idx)
 
@@ -972,8 +973,8 @@ class AGVReplanner:
             action_node = int(action_node)
         except Exception:
             return set()
-        if v == action_node:
-            return {u}
+        if self.resources.key(v) == self.resources.key(action_node):
+            return self.resources.expand([u])
         return set()
 
     def _node_free_for_yield(
@@ -996,7 +997,7 @@ class AGVReplanner:
             if st is None:
                 continue
             if st.current_position_type == "node" and st.current_node is not None:
-                if int(st.current_node) == yield_node:
+                if self.resources.key(st.current_node) == self.resources.key(yield_node):
                     return False, f"node occupied by AGV{agv_id} at {float(check_time):.2f}"
         return True, ""
 
@@ -1020,29 +1021,12 @@ class AGVReplanner:
         if end_time < start_time:
             start_time, end_time = end_time, start_time
 
-        candidate_ids = {
-            int(window.agv_id)
-            for window in getattr(self.timeline_engine, "node_occupy", {}).get(yield_node, [])
-        }
-        for agv_id, tl in getattr(self.timeline_engine, "timelines", {}).items():
-            try:
-                agv_id = int(agv_id)
-                if low_agv_id is not None and agv_id == int(low_agv_id):
+        for node in self.resources.aliases.get(yield_node, (yield_node,)):
+            for w in self.timeline_engine.node_occupy.get(node, ()):
+                if w.agv_id == low_agv_id:
                     continue
-                if agv_id not in candidate_ids:
-                    continue
-            except Exception:
-                continue
-            for w in getattr(tl, "node_windows", {}).get(yield_node, []):
-                try:
-                    ws, we = float(w.start), float(w.end)
-                except Exception:
-                    continue
-                if max(start_time, ws) <= min(end_time, we):
-                    return (
-                        False,
-                        f"node preoccupied by AGV{agv_id} at [{ws:.2f}, {we:.2f}]"
-                    )
+                if max(start_time, w.start) <= min(end_time, w.end):
+                    return False, f"node preoccupied by AGV{w.agv_id} at [{w.start:.2f}, {w.end:.2f}]"
         return True, ""
 
     def _control_region_free_for_yield(
@@ -1215,7 +1199,7 @@ class AGVReplanner:
             low_agv_id: Optional[int] = None
     ) -> Tuple[Optional[int], str]:
         rollback_node = int(rollback_node)
-        overlap_nodes = {int(x) for x in (overlap_nodes or set())}
+        overlap_nodes = self.resources.expand(overlap_nodes or ())
         high_future_nodes = self._high_priority_future_nodes(high_path or [], high_ref_idx)
         speed = float(speed or 1.0)
 
@@ -1521,9 +1505,9 @@ class AGVReplanner:
         if not path:
             return None
         start = 0 if high_ref_idx is None else max(0, min(int(high_ref_idx), len(path) - 1))
-        candidates = [i for i in range(start, len(path)) if path[i] == int(node)]
+        candidates = [i for i in range(start, len(path)) if self.resources.key(path[i]) == self.resources.key(node)]
         if not candidates:
-            candidates = [i for i, n in enumerate(path) if n == int(node)]
+            candidates = [i for i, n in enumerate(path) if self.resources.key(n) == self.resources.key(node)]
         if not candidates:
             return None
         idx = candidates[0]
@@ -1543,7 +1527,7 @@ class AGVReplanner:
         if tl is None:
             return None
         path = [int(x) for x in (tl.path or [])]
-        overlap_nodes = {int(x) for x in (overlap_nodes or set())}
+        overlap_nodes = self.resources.expand(overlap_nodes or ())
         if not path or not overlap_nodes:
             return None
         start = 0 if high_ref_idx is None else max(0, min(int(high_ref_idx), len(path) - 1))
@@ -1966,8 +1950,8 @@ class AGVReplanner:
                 others = [t for aid, t in self.timeline_engine.timelines.items()
                           if aid != low_agv.agv_id]
                 # Do not wait in another route, or behind another vehicle's goal.
-                if (all(wait_node not in t.path for t in others)
-                        and all(not t.path or t.path[-1] not in timeline.path[boundary + 1:]
+                if (all(not self.resources.contains(t.path, wait_node) for t in others)
+                        and all(not t.path or not self.resources.contains(timeline.path[boundary + 1:], t.path[-1])
                                 for t in others)):
                     start = float(timeline.leave_times[boundary])
                     _, end = self.timeline_engine.wait_window_by_conflict_info(
@@ -2043,7 +2027,7 @@ class AGVReplanner:
             high_ref_idx=self._extract_conflict_path_index(conflict, high_id),
             action_node=action_node
         )
-        if len(overlap_nodes) >= 3 and int(action_node) in overlap_nodes:
+        if len({self.resources.key(n) for n in overlap_nodes}) >= 3 and int(action_node) in overlap_nodes:
             timeline = self.timeline_engine.timelines.get(low_id)
             if (timeline is not None
                     and low_id in self.timeline_engine.rms_replan_start_indices
@@ -2056,8 +2040,8 @@ class AGVReplanner:
                     wait_node = timeline.path[boundary]
                     others = [t for aid, t in self.timeline_engine.timelines.items() if aid != low_id]
                     if (wait_node not in overlap_nodes
-                            and all(wait_node not in t.path for t in others)
-                            and all(not t.path or t.path[-1] not in timeline.path[boundary + 1:]
+                            and all(not self.resources.contains(t.path, wait_node) for t in others)
+                            and all(not t.path or not self.resources.contains(timeline.path[boundary + 1:], t.path[-1])
                                     for t in others)):
                         start = float(timeline.leave_times[boundary])
                         _, end = self.timeline_engine.wait_window_by_conflict_info(
@@ -2079,7 +2063,7 @@ class AGVReplanner:
             )
 
         # ===== 关键改动：先判“动作点是否冲突节点”，命中则优先避让 =====
-        if conflict_node is not None and int(action_node) == conflict_node:
+        if conflict_node is not None and self.resources.key(action_node) == self.resources.key(conflict_node):
             rr = self.generate_local_reroute_plan(
                 s=original_states[low_id],
                 st_low=low_at,
@@ -2393,7 +2377,7 @@ class AGVReplanner:
             index = int(ti[key + '_edge_index'])
             tl = self.timeline_engine.timelines[int(agv_id)]
             edge = self._extract_agv_directed_edge_from_expr(str(ti['edge_id']), first)
-            if index < 0 or index + 1 >= len(tl.path) or tuple(tl.path[index:index + 2]) != edge:
+            if index < 0 or index + 1 >= len(tl.path) or tuple(self.resources.path(tl.path[index:index + 2])) != edge:
                 return None
             enter = float(ti[key + '_window'][0])
             conflict_time = float(ti['conflict_start'])
@@ -2471,7 +2455,12 @@ class AGVReplanner:
             low_w, high_w, low_is_first = w1, w2, True
 
         low_enter, high_exit = float(low_w[0]), float(high_w[1])
-        low_edge = self._extract_agv_directed_edge_from_expr(edge_expr, agv_is_first=low_is_first)
+        index = self._extract_conflict_path_index(conflict, low_id)
+        low_edge = self._extract_agv_directed_edge_from_expr(edge_expr, low_is_first)
+        if self.resources.aliases:
+            path = self.timeline_engine.timelines[low_id].path
+            native = path[index:index + 2] if index is not None and index >= 0 else []
+            low_edge = tuple(native) if len(native) == 2 and tuple(self.resources.path(native)) == low_edge else None
 
         if not same_dir and self._opposite_edge_entry_state(conflict, low_id) is None:
             return self._mk_result(
@@ -2529,16 +2518,16 @@ class AGVReplanner:
             return None
         wait_node = int(high_path[wait_idx])
         current_node = self.get_action_node(low_at)
-        if current_node is None or current_node not in high_path:
+        if current_node is None or not self.resources.contains(high_path, current_node):
             return None
         current_idx = self._path_index_for_state_action(low_path, low_at, int(current_node))
         if current_idx is None or current_idx < self.timeline_engine.rms_replan_start_indices.get(low_id, 0):
             return None
-        if int(high_path[-1]) in low_path[current_idx + 1:]:
+        if self.resources.contains(low_path[current_idx + 1:], high_path[-1]):
             return None
         # Keep a valid local maneuver. Returning to the other AGV's destination
         # is not valid, even if a neighboring yield node is available.
-        if int(current_node) != int(high_path[-1]):
+        if self.resources.key(current_node) != self.resources.key(high_path[-1]):
             local_yield, _ = self.find_local_yield_neighbor(
                 int(current_node), high_path, low_at, conflict=conflict,
                 high_agv_id=high_id, low_agv_id=low_id,
@@ -2549,10 +2538,10 @@ class AGVReplanner:
         high_tl = self.timeline_engine.timelines[high_id]
         low_tl = self.timeline_engine.timelines[low_id]
         stop_idx = next((i for i in range(current_idx + 1, len(low_path))
-                         if int(low_path[i]) == wait_node), len(low_path))
+                         if self.resources.key(low_path[i]) == self.resources.key(wait_node)), len(low_path))
         for action_idx in range(current_idx + 1, stop_idx):
             action_node = int(low_path[action_idx])
-            if (action_node not in high_path[wait_idx + 1:]
+            if (not self.resources.contains(high_path[wait_idx + 1:], action_node)
                     or int(self.node_to_control_region.get(action_node, 0)) != 0
                     or action_node in self.forbidden_nodes
                     or any(int(self.node_to_control_region.get(int(node), 0)) != 0
@@ -2566,10 +2555,10 @@ class AGVReplanner:
                 action_node, high_path, action_at, conflict=conflict,
                 high_agv_id=high_id, low_agv_id=low_id,
                 low_original_path=low.original_path)
-            if (yield_node is None or int(yield_node) in high_path
+            if (yield_node is None or self.resources.contains(high_path, yield_node)
                     or int(yield_node) in low_path
                     or int(self.node_to_control_region.get(int(yield_node), 0)) != 0
-                    or wait_node in low_path[current_idx:action_idx + 1]):
+                    or self.resources.contains(low_path[current_idx:action_idx + 1], wait_node)):
                 continue
             go = self.timeline_engine.move_time(action_node, int(yield_node), low.speed)
             back = self.timeline_engine.move_time(int(yield_node), action_node, low.speed)
@@ -2711,9 +2700,9 @@ class AGVReplanner:
             high_action_at = self._normalize_predictive_action_state(high_at, t_conf)
             high_action_node = self.get_action_node(high_action_at)
             if (conflict_node is not None
-                    and self.get_action_node(low_at) == int(conflict_node)
+                    and self.resources.key(self.get_action_node(low_at)) == self.resources.key(conflict_node)
                     and high_action_node is not None
-                    and high_action_node != int(conflict_node)):
+                    and self.resources.key(high_action_node) != self.resources.key(conflict_node)):
                 # Before reversing passage order, keep the yielding AGV at
                 # its adjustable boundary when it can safely wait off-route.
                 timeline = self.timeline_engine.timelines[low_id]
@@ -2721,7 +2710,7 @@ class AGVReplanner:
                 action_index = low_at.path_index + int(low_at.current_position_type == "edge")
                 wait_node = timeline.path[boundary]
                 if (boundary < action_index and self._can_actively_yield(low_id)
-                        and wait_node not in self.timeline_engine.timelines[high_id].path):
+                        and not self.resources.contains(self.timeline_engine.timelines[high_id].path, wait_node)):
                     start = float(timeline.leave_times[boundary])
                     _, end = self.timeline_engine.wait_window_by_conflict_info(
                         conflict.time_info, high_id, 0.0, self.safety_interval)
@@ -2744,7 +2733,7 @@ class AGVReplanner:
                 and conflict.type in (ConflictType.NODE_CROSSING, ConflictType.NODE_OPPOSITE)
                 and not elevator_locked and not rollback_locked and not region_reversed
                 and self._can_actively_yield(high_id)
-                and self.get_action_node(low_at) == states[high_id].path[-1]):
+                and self.resources.key(self.get_action_node(low_at)) == self.resources.key(states[high_id].path[-1])):
             high_id, low_id = low_id, high_id
             high_at, low_at = low_at, self._normalize_predictive_action_state(high_at, t_conf)
 
@@ -3011,7 +3000,7 @@ class AGVReplanner:
         # Only the residual wait from this encounter can be shortened further.
         ahead = pass_route.path[pass_index + 1:pass_index + 1 + engine.occupy_ahead]
         pass_departure = pass_route.leave_times[pass_index]
-        if avoid.action_node in ahead and abs(pass_departure - spans[passing][2]) <= 1e-6:
+        if self.resources.contains(ahead, avoid.action_node) and abs(pass_departure - spans[passing][2]) <= 1e-6:
             release = yield_route.unlock_times[yield_index] - overlap
             depart = max(windows[passing][0], release + self.safety_interval)
             if depart < pass_departure - overlap:

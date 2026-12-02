@@ -92,6 +92,8 @@ class TimelineEngine:
     """
 
     def __init__(self, map_data: Dict, occupy_ahead: int = 2):
+        from rms_topology import StationResources
+        self.resources = StationResources(map_data)
         self.map_data = map_data
         self.rows = int(map_data.get("rows", 20))
         self.cols = int(map_data.get("cols", 10))
@@ -1191,7 +1193,7 @@ class TimelineEngine:
         tl = self.timelines.get(int(agv_id))
         if tl is None:
             return None
-        w = self._select_window_for_node(tl.node_windows.get(int(node), []))
+        w = self._select_window_for_node(self.resources.windows_at(tl.node_windows, int(node)))
         if w is None:
             return None
         t = float(w.end)
@@ -1234,7 +1236,7 @@ class TimelineEngine:
         tl = self.timelines.get(int(high_agv_id))
         if tl is not None:
             w = self._select_window_for_node(
-                tl.node_windows.get(int(action_node), []),
+                self.resources.windows_at(tl.node_windows, int(action_node)),
                 at_time=t_conf
             )
             if w is not None:

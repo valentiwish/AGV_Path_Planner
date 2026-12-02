@@ -948,7 +948,7 @@ class RealtimeConflictMonitor:
                 action_occurrence = timeline._build_occ_list(moving_path)[action_index][1]
                 try:
                     detour = replanner._reroute_between_anchors_avoid_forbidden(
-                        action_node, int(moving_path[-1]), {int(node_index)}
+                        action_node, int(moving_path[-1]), replanner.resources.expand([node_index])
                     )
                 except Exception as exc:
                     detour = []
@@ -993,22 +993,22 @@ class RealtimeConflictMonitor:
                     avoid_node = earliest.time_info.get("node_index") if isinstance(earliest.time_info, dict) else None
                     detour = []
                     detour_agv_id = int(low_id)
-                    if avoid_node is not None and int(avoid_node) != int(low_path[-1]):
+                    if avoid_node is not None and replanner.resources.key(avoid_node) != replanner.resources.key(low_path[-1]):
                         try:
                             detour = replanner._reroute_between_anchors_avoid_forbidden(
-                                low_action_node, int(low_path[-1]), {int(avoid_node)}
+                                low_action_node, int(low_path[-1]), replanner.resources.expand([avoid_node])
                             )
                         except Exception:
                             detour = []
                     if not detour and avoid_node is not None and int(high_id) in states:
                         alternate_path = list(states[int(high_id)].path)
-                        if len(alternate_path) > 1 and int(avoid_node) != int(alternate_path[-1]):
+                        if len(alternate_path) > 1 and replanner.resources.key(avoid_node) != replanner.resources.key(alternate_path[-1]):
                             alternate_index = 0
                             alternate_node = int(alternate_path[alternate_index])
                             alternate_occ = timeline._build_occ_list(alternate_path)[alternate_index][1]
                             try:
                                 detour = replanner._reroute_between_anchors_avoid_forbidden(
-                                    alternate_node, int(alternate_path[-1]), {int(avoid_node)}
+                                    alternate_node, int(alternate_path[-1]), replanner.resources.expand([avoid_node])
                                 )
                             except Exception:
                                 detour = []
