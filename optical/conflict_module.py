@@ -1,6 +1,7 @@
 import numpy as np
+from planner_runtime import timed_solver_method
 from typing import Dict, List, Tuple, Optional
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import logging
 from collections import defaultdict
@@ -923,6 +924,7 @@ class ConflictDetector:
         self._validated_path_cache[cache_key] = True
         return True
 
+    @timed_solver_method("region_windows")
     def _merge_region_time_windows(self, agv_infos: List[Dict], all_agv_node_windows: Dict[int, Dict[int, List[TimeWindow]]]) -> Dict:
         active_ids = {int(info["id"]) for info in agv_infos}
         for stale_id in tuple(self._region_windows_by_agv):
@@ -1144,9 +1146,23 @@ class ConflictDetector:
         conflicts = []
         detected_pairs = set()
 
+        owners = getattr(self.timeline_engine, 'terminal_owners', ())
         for node_index, windows in node_occupy_windows.items():
-            chronological = (sorted(windows, key=lambda w: w.start) if self.resources.aliases
-                             else self.timeline_engine.get_node_chronological_windows(node_index))
+            if len(windows) < 2:
+                continue
+            for i, stop in enumerate(windows):
+                owner = stop.agv_id
+                if owner not in owners or stop.path_index != len(agv_paths[owner])-1:
+                    continue
+                last = max((w.end for w in windows if agv_paths[w.agv_id][-1] != node_index
+                            and w.start >= stop.end), default=None)
+                if last is not None:
+                    windows = list(windows)
+                    windows[i] = replace(stop, end=last)
+            if self.resources.aliases or windows is not node_occupy_windows[node_index]:
+                chronological = sorted(windows, key=lambda w: w.start)
+            else:
+                chronological = self.timeline_engine.get_node_chronological_windows(node_index)
             for i, candidate_indices in self._overlap_groups(windows, chronological):
                 for j in candidate_indices:
                     w1, w2 = windows[i], windows[j]
@@ -1361,6 +1377,10 @@ class ConflictDetector:
         # overlap at this occurrence.  Repeated nodes remain unambiguous
         # because idx1/idx2 were resolved from path_index/occurrence above.
         has_same_edge = bool(edges1.intersection(edges2))
+        if (has_same_edge and idx1 > 0 and idx2 > 0
+                and agv1_path[idx1 - 1] != agv2_path[idx2 - 1]
+                and (w1.start - w2.start) * (w1.end - w2.end) < 0):
+            return ConflictType.NODE_CROSSING, 7, f"车辆进入与释放节点{conflict_node}的先后不一致"
         if has_same_edge:
             time_interval = min(abs(w2.start - w1.end), abs(w1.start - w2.end))
             if 0 <= time_interval < safety_interval:
@@ -1369,6 +1389,7 @@ class ConflictDetector:
 
         return ConflictType.NODE_CROSSING, 7, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}路径交叉"
 
+    @timed_solver_method("edge_check")
     def _detect_edge_conflicts_simple(self, edge_occupy_windows: Dict[str, List[TimeWindow]]) -> List[ConflictDetail]:
         conflicts, detected_pairs = [], set()
 
@@ -1497,6 +1518,7 @@ class ConflictDetector:
 
         return conflicts
 
+    @timed_solver_method("forbidden_check")
     def _detect_forbidden_zone_conflicts(self, agv_infos, forbidden_zones):
         conflicts = []
         if not forbidden_zones:
@@ -1563,6 +1585,7 @@ class ConflictDetector:
 
         return conflicts
 
+    @timed_solver_method("region_check")
     def _detect_region_conflicts(self, region_occupy_windows, control_region_ids):
         valid_region_set = set(control_region_ids) if control_region_ids else set(self.control_region_id_list)
         conflicts, detected_pairs = [], set()
@@ -1606,6 +1629,7 @@ class ConflictDetector:
                     detected_pairs.add(pair_key)
         return conflicts
 
+    @timed_solver_method("node_check")
     def _detect_node_conflicts_first_only(self, node_occupy_windows, agv_paths, safety_interval):
         all_conflicts = self._detect_node_conflicts_based_on_path(
             node_occupy_windows=node_occupy_windows,
@@ -1614,8 +1638,13 @@ class ConflictDetector:
         )
 
         groups = {}
+        owners = getattr(self.timeline_engine, "terminal_owners", ())
         for c in all_conflicts:
             pair = tuple(sorted(c.agv_ids))
+            if self._strict_gate_suppresses(c) and any(
+                    a in owners and agv_paths[a][-1] != agv_paths[b][-1] and agv_paths[a][-1] in agv_paths[b][:-1]
+                    for a, b in (pair, pair[::-1])):
+                continue
             groups.setdefault(pair, []).append(c)
 
         result = []

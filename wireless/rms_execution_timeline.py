@@ -3,6 +3,8 @@ import json
 import math
 from threading import RLock
 
+from passage_order import PassageSession
+
 
 UNKNOWN_REGION_WAIT = 30.0
 UNKNOWN_REGION_RENEWAL_WAIT = 5.0
@@ -12,6 +14,8 @@ WAIT_LOCK_EPSILON = 0.001
 _EPS = 1e-9
 _business_state = {}
 _business_lock = RLock()
+
+passage_session = PassageSession()
 
 
 def business_roles(data=None, realtime_data=None):
@@ -45,7 +49,8 @@ def business_roles(data=None, realtime_data=None):
                                           'end': end, 'role': role}
                 if old and old['end'] != end:
                     _business_state[robot]['previous'] = {'role': old['role'], 'end': old['end']}
-        roles = {robot: {'role': value['role'], 'end': value['end']}
+        roles = {robot: {'role': value['role'], 'end': value['end'],
+                         'next': value['seq'][value['cursor']] if value['role'] == 'intermediate' else None}
                  for robot, value in _business_state.items()}
         if realtime_data is not None:
             ends = {a['robotName']: a['endPoint'] for a in realtime_data['agents']}

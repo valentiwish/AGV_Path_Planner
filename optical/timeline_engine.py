@@ -1657,7 +1657,7 @@ class TimelineEngine:
                 effective_time = float(tl.arrival_times[active_action_idx])
                 conflict_start = self._rr_get(r, "conflict_start", None)
                 maneuver_start = self._rr_get(r, "effective_time", None)
-                if (maneuver_start is not None and self._rr_get(r, "requested_strategy") == "reroute"
+                if (maneuver_start is not None and self._rr_get(r, "requested_strategy") in ("reroute", "rollback")
                         and self._rr_get(r, "yield_node") is not None):
                     effective_time = max(effective_time, float(maneuver_start))
                 elif conflict_start is not None:

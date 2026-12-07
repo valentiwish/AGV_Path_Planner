@@ -184,8 +184,17 @@ class RequestTrace:
         default_factory=list
     )
 
+    started_tick: float = field(default_factory=time.perf_counter, init=False, repr=False, compare=False)
+    _previous_tick: Optional[float] = field(default=None, init=False, repr=False, compare=False)
+
     def mark(self, message: str, *, ok: Optional[bool] = None, **values: Any) -> None:
         """Append one step; ``ok`` renders as ✓ / ✗ / ·."""
+        if self.interface == "active":
+            now = time.perf_counter()
+            previous = self.started_tick if self._previous_tick is None else self._previous_tick
+            values["step_ms"] = round((now - previous) * 1000, 3)
+            values["request_ms"] = round((now - self.started_tick) * 1000, 3)
+            self._previous_tick = now
         self.timeline.append((time.time(), str(message), ok, list(values.items())))
 
     def set_request_summary(self, text: str) -> None:

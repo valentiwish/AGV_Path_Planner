@@ -11,6 +11,8 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, Mapping, Optional
 from fastapi import APIRouter, HTTPException, Request, Response
 from active_request import handle_active_request
+from planner_runtime import StageTimes, solver_scope
+from optical.algorithm_logging import algorithm_log
 from optical.astar_module import NoPathError
 from optical.rds_http_interface_package.planner_config import rds_base_url as configured_rds_base_url
 from optical.rds_http_interface_package.interface_logging import (
@@ -148,7 +150,8 @@ def _set_job(task_id: str, **updates: Any) -> None:
         if task_id in _JOBS:
             _JOBS[task_id].update(updates)
 
-def _run_job(task_id: str) -> None:
+def _run_job(task_id: str, queued_at: Optional[float] = None) -> None:
+    worker_started = time.perf_counter()
     job = get_job(task_id)
     if not job:
         _pop_trace(task_id)
@@ -163,12 +166,16 @@ def _run_job(task_id: str) -> None:
     started = time.perf_counter()
     try:
         with bind_trace(trace):
+            trace.mark("正式规划线程就绪",
+                       queue_ms=round((worker_started - queued_at) * 1000, 3) if queued_at is not None else None,
+                       job_setup_ms=round((started - worker_started) * 1000, 3))
+            conversion_times = StageTimes()
             internal = to_internal_active(
                 payload,
                 active_plan_received_at=job["received_at"],
-                task_id=task_id,
+                task_id=task_id, stage_times=conversion_times,
             )
-            trace.mark("转换层输入转换成功", ok=True)
+            trace.mark("转换层输入转换成功", ok=True, **conversion_times.milliseconds())
             runner = _PLAN_RUNNER
             if runner is None:
                 raise RuntimeError(
@@ -177,7 +184,8 @@ def _run_job(task_id: str) -> None:
                 )
             # Active planning starts only after RMS acknowledges its frozen scope.
             _set_job(task_id, state="PLANNING")
-            context = runner(internal, task_id, payload)
+            with solver_scope(task_id, "formal", trace.started_tick):
+                context = runner(internal, task_id, payload)
             trace.mark("算法规划成功", ok=True)
             robot_ids = job["robot_ids"]
             if not set(_selected_robot_ids(internal, context)) <= set(robot_ids):
@@ -195,6 +203,8 @@ def _run_job(task_id: str) -> None:
                     expected_robot_ids=robot_ids,
                     status="success",
                 )
+                from optical.rms_execution_timeline import passage_session
+                passage_session.accept(context["timeline_engine"], inner)
             else:
                 result = {"skipped": True}
                 trace.mark("2.3.5 结果回调跳过", ok=False, reason="RDS_CALLBACK_DISABLED=1")
@@ -228,7 +238,8 @@ def _run_job(task_id: str) -> None:
                     info=planning_failure_info(exc),
                 )
                 trace.mark("→ 2.3.5 发送失败回调", ok=None, taskId=task_id, status="failed")
-                response = send_callback_payload(failure, rds_base_url=rds_base_url)
+                with bind_trace(trace):
+                    response = send_callback_payload(failure, rds_base_url=rds_base_url)
                 _set_job(task_id, failure_callback_http=response["httpStatus"])
             except Exception as callback_exc:
                 trace.mark(
@@ -255,7 +266,7 @@ async def path_planning_task(request: Request) -> Dict[str, Any]:
     )
 
 
-async def accept_active_request(payload, trace, received_at) -> Dict[str, Any]:
+async def accept_active_request(payload, trace, received_at, *, validated=False) -> Dict[str, Any]:
     trace.mark("输入校验通过", ok=True)
     trace.set_request_summary(_summarize_active_payload(payload))
     task_id = _new_task_id()
@@ -263,15 +274,22 @@ async def accept_active_request(payload, trace, received_at) -> Dict[str, Any]:
     robot_ids = all_robot_ids
     if len(all_robot_ids) > 1:
         try:
-            internal = to_internal_active(payload, active_plan_received_at=received_at, task_id=task_id)
+            conversion_times = StageTimes()
+            internal = to_internal_active(
+                payload, active_plan_received_at=received_at, task_id=task_id,
+                validated=validated, stage_times=conversion_times,
+            )
+            trace.mark("预演输入转换完成", taskId=task_id, **conversion_times.milliseconds())
             runner = _PLAN_RUNNER
             if runner is not None:
-                with contextlib.redirect_stdout(io.StringIO()):
+                with solver_scope(task_id, "preview", trace.started_tick), contextlib.redirect_stdout(io.StringIO()):
                     preview = runner(internal, task_id, payload)
+                trace.mark("预演规划完成", taskId=task_id)
                 robot_ids = _selected_robot_ids(internal, preview) or all_robot_ids
         except (NoPathError, RMSInputError):
             # Preserve the existing ACK -> failure callback behavior for invalid
             # or infeasible requests; the formal run reports the planning error.
+            trace.mark("预演未生成可用方案", taskId=task_id)
             robot_ids = all_robot_ids
     with _LOCK:
         _JOBS[task_id] = {
@@ -289,6 +307,8 @@ async def accept_active_request(payload, trace, received_at) -> Dict[str, Any]:
         mode="async_ack",
         duration_ms=int(round((time.time() - received_at) * 1000)),
     )
+    algorithm_log(f"[TIMING] taskId={task_id} request_id={trace.request_id} stage=ack_ready "
+                  f"request_ms={(time.perf_counter() - trace.started_tick) * 1000:.3f}")
     # RMS freezes exactly the selected robots in this accepted request.
     return {
         "status": "success",
@@ -320,7 +340,9 @@ async def path_planning_ack(request: Request) -> Response:
             trace = _TRACES.get(task_id)
             if trace is not None:
                 trace.mark("收到 RMS 冻结确认", ok=True, taskId=task_id, status=payload["status"])
-            _EXECUTOR.submit(_run_job, task_id)
+                algorithm_log(f"[TIMING] taskId={task_id} stage=freeze_ack_received "
+                              f"request_ms={(time.perf_counter() - trace.started_tick) * 1000:.3f}")
+            _EXECUTOR.submit(_run_job, task_id, time.perf_counter())
             job["state"] = "ACCEPTED"
     return Response(status_code=200)
 

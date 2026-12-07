@@ -1,12 +1,14 @@
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from wireless.rds_http_interface_package.planner_settings import NODE_STAY_TIME
 from collections import deque
 from typing import Dict, List, Tuple, Optional
 import numpy as np
+from planner_runtime import timed_solver_method
+import passage_order
 from wireless.conflict_module import ConflictDetail, ConflictType
 from wireless.timeline_engine import TimelineEngine, AGVStateAtTime
-from wireless.astar_module import AStarPlanner
+from wireless.astar_module import AStarPlanner, NoPathError
 
 _REPEATED_WAIT_AVOIDANCE = "local oscillation: repeated wait upgraded to spatial avoidance"
 
@@ -349,9 +351,7 @@ class AGVReplanner:
         return False
 
     def _record_local_conflict(self, conflict: ConflictDetail) -> bool:
-        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
-                or (conflict.type == ConflictType.EDGE_OCCUPY
-                    and conflict.time_info.get('same_direction', True))):
+        if passage_order.same_direction(conflict):
             return False
         pair = self._local_conflict_pair(conflict)
         if pair is None:
@@ -425,9 +425,7 @@ class AGVReplanner:
             t_conf: float,
             state_by_id: Dict[int, AGVStateAtTime]
     ) -> Optional[Tuple[int, int, AGVStateAtTime, AGVStateAtTime]]:
-        if (conflict.type == ConflictType.NODE_SAME_DIRECTION
-                or (conflict.type == ConflictType.EDGE_OCCUPY
-                    and conflict.time_info.get('same_direction', True))):
+        if passage_order.same_direction(conflict):
             return None
         pair = self._local_conflict_pair(conflict)
         if pair is None or not self._local_oscillation_active(pair):
@@ -450,6 +448,7 @@ class AGVReplanner:
             return None
         return high_id, low_id, state_by_id[high_id], state_by_id[low_id]
 
+    @timed_solver_method("replan_path_check")
     def _topology_valid_replan_path(self, result: ReplanResult, speed: float) -> bool:
         path = [int(node) for node in (getattr(result, "new_path", None) or [])]
         if not path:
@@ -474,6 +473,7 @@ class AGVReplanner:
                 return False
         return True
 
+    @timed_solver_method("priority")
     def determine_priority_at_conflict_time(
             self,
             conflict: ConflictDetail,
@@ -529,7 +529,7 @@ class AGVReplanner:
         priority2 = int(getattr(s2, "task_priority", 1) or 1)
         priority1 = priority1 if priority1 in (1, 2, 3) else 1
         priority2 = priority2 if priority2 in (1, 2, 3) else 1
-        if conflict.type != ConflictType.NODE_SAME_DIRECTION:
+        if not passage_order.same_direction(conflict):
             if priority1 != priority2:
                 if priority1 > priority2:
                     return self._apply_active_yield_constraint(a1_id, a2_id, s1_at, s2_at)
@@ -545,12 +545,7 @@ class AGVReplanner:
                 fixed_order = (a1_id, a2_id) if passes1 else (a2_id, a1_id)
         fixed_states = (s1_at, s2_at) if fixed_order[0] == a1_id else (s2_at, s1_at)
 
-        same_direction = (
-            conflict.type == ConflictType.NODE_SAME_DIRECTION
-            or (conflict.type == ConflictType.EDGE_OCCUPY
-                and bool(conflict.time_info.get("same_direction", True)))
-        )
-        if not same_direction:
+        if not passage_order.same_direction(conflict):
             return self._apply_active_yield_constraint(*fixed_order, *fixed_states)
 
         node_window_priority = self._determine_node_priority_by_window_start(conflict, fixed_order)
@@ -986,6 +981,11 @@ class AGVReplanner:
         if self.timeline_engine is None:
             return True, ""
         yield_node = int(yield_node)
+        context = self.timeline_engine.map_data.get('rms_context', {})
+        parked = context.get('parked_locks', {})
+        robot = context.get('robot_name_by_agv_id', {}).get(low_agv_id)
+        if parked.get(self.timeline_engine.map_data['node_names'][yield_node]) not in (None, robot):
+            return False, "parked station"
         for agv_id in list(getattr(self.timeline_engine, "timelines", {}).keys()):
             try:
                 agv_id = int(agv_id)
@@ -1111,7 +1111,8 @@ class AGVReplanner:
             conflict: Optional[ConflictDetail] = None,
             high_agv_id: Optional[int] = None,
             low_agv_id: Optional[int] = None,
-            low_original_path: Optional[List[int]] = None
+            low_original_path: Optional[List[int]] = None,
+            action_leave_time: Optional[float] = None
     ) -> Tuple[Optional[int], str]:
         low_path = [int(x) for x in (getattr(low_agv_state, "path", None) or [])]
         if low_agv_id is None:
@@ -1123,7 +1124,8 @@ class AGVReplanner:
             low_agv_state, int(action_node), low_original_path
         )
         conflict_start = self._conflict_start_time(conflict)
-        action_leave_time = self.timeline_engine.local_yield_departure(low_agv_state, conflict_start)
+        if action_leave_time is None:
+            action_leave_time = self.timeline_engine.local_yield_departure(low_agv_state, conflict_start)
         speed = float(getattr(low_agv_state, "speed", 1.0) or 1.0)
 
         best_node, best_cost = None, float("inf")
@@ -1204,8 +1206,14 @@ class AGVReplanner:
 
         best_node, best_cost = None, float("inf")
         rejected_reasons = []
+        engine = self.timeline_engine
+        robot = engine.map_data.get('rms_context', {}).get('robot_name_by_agv_id', {}).get(low_agv_id)
+        locked = passage_order._other_station_locks(engine, robot) if robot else set()
         for nb, go_cost in self._get_action_neighbors(rollback_node):
             nb = int(nb)
+            if nb in locked:
+                rejected_reasons.append(f"{nb}:locked by another robot")
+                continue
             if nb in overlap_nodes:
                 rejected_reasons.append(f"{nb}:in overlap_segment")
                 continue
@@ -1294,6 +1302,7 @@ class AGVReplanner:
         return self._compact(prefix + [yield_node, action_node] + suffix)
 
     # ===== 结果构建 =====
+    @timed_solver_method("wait_plan")
     def generate_wait_plan(
             self,
             s: AGVState,
@@ -1494,7 +1503,7 @@ class AGVReplanner:
             suffix_after_action = suffix_after_action[1:]
         return self._compact(body + suffix_after_action)
 
-    def _high_leave_node_time(self, high_agv: Optional[AGVState], node: int, high_ref_idx: Optional[int]) -> Optional[float]:
+    def _high_leave_node_time(self, high_agv: Optional[AGVState], node: int, high_ref_idx: Optional[int], with_visit=False):
         if high_agv is None or self.timeline_engine is None:
             return None
         tl = self.timeline_engine.timelines.get(int(high_agv.agv_id))
@@ -1511,15 +1520,16 @@ class AGVReplanner:
             return None
         idx = candidates[0]
         if 0 <= idx < len(tl.leave_times):
-            return float(tl.unlock_times[idx] if idx == len(path) - 1 else tl.leave_times[idx])
+            value = float(tl.unlock_times[idx])
+            return (value, idx) if with_visit else value
         return None
 
     def _high_leave_overlap_time(
             self,
             high_agv: Optional[AGVState],
             overlap_nodes: set,
-            high_ref_idx: Optional[int]
-    ) -> Optional[float]:
+            high_ref_idx: Optional[int], with_visit=False
+    ):
         if high_agv is None or self.timeline_engine is None:
             return None
         tl = self.timeline_engine.timelines.get(int(high_agv.agv_id))
@@ -1531,18 +1541,22 @@ class AGVReplanner:
             return None
         start = 0 if high_ref_idx is None else max(0, min(int(high_ref_idx), len(path) - 1))
         times = [
-            float(tl.unlock_times[i] if i == len(path) - 1 else tl.leave_times[i])
+            (float(tl.unlock_times[i]), i)
             for i in range(start, min(len(path), len(tl.leave_times)))
             if int(path[i]) in overlap_nodes
         ]
         if not times:
             times = [
-                float(tl.unlock_times[i] if i == len(path) - 1 else tl.leave_times[i])
+                (float(tl.unlock_times[i]), i)
                 for i in range(0, min(len(path), len(tl.leave_times)))
                 if int(path[i]) in overlap_nodes
         ]
-        return max(times) if times else None
+        if not times:
+            return None
+        latest = max(times)
+        return latest if with_visit else latest[0]
 
+    @timed_solver_method("rollback_plan")
     def generate_rollback_avoidance_plan(
             self,
             s: AGVState,
@@ -1594,7 +1608,10 @@ class AGVReplanner:
         low_ready = self.timeline_engine.low_ready_time_from_state(st_low) if self.timeline_engine is not None else 0.0
         low_action_start = t_conf + float(low_ready)
 
-        if int(action_node) not in overlap_nodes and not (conflict and conflict.time_info.get("terminal_head_on")):
+        wait_before_rollback = int(action_node) not in overlap_nodes and not (
+            conflict and conflict.time_info.get("terminal_head_on")
+        )
+        if wait_before_rollback or action_idx == 0:
             high_clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
             if high_clear is None:
                 high_clear = t_conf
@@ -1606,11 +1623,12 @@ class AGVReplanner:
                 action_node=int(action_node),
                 start_t=wait_start,
                 end_t=wait_end,
-                reason="rollback: action_node outside overlap_segment, wait before rollback",
+                reason=("rollback: action_node outside overlap_segment, wait before rollback"
+                        if wait_before_rollback else "rollback: at path start, wait in place"),
                 action_occurrence=self._occurrence_at_index(s.path, action_idx)
             )
 
-        if action_idx <= 0:
+        if action_idx < 0:
             return self._mk_result(
                 agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
                 feasible=False, requested_strategy="rollback", wait_time=0.0, new_path=s.path[:],
@@ -1624,6 +1642,11 @@ class AGVReplanner:
         rejected_reasons = []
         original = [int(x) for x in (getattr(s, "original_path", None) or [])]
         original_entry_idx, rollback_entry_path = self._rollback_original_entry(s, int(action_node), action_idx)
+        if original_entry_idx == 0 and action_idx > 0:
+            # A temporary maneuver may have a reversible approach before the task start.
+            original = s.path
+            s = replace(s, original_path=original)
+            original_entry_idx, rollback_entry_path = action_idx, [action_node]
         if original and original_entry_idx is not None and original_entry_idx > 0 and rollback_entry_path:
             for original_rollback_idx in range(int(original_entry_idx) - 1, -1, -1):
                 to_rollback_path = list(rollback_entry_path) + list(reversed(original[original_rollback_idx:original_entry_idx]))
@@ -1648,10 +1671,27 @@ class AGVReplanner:
                         continue
                     chosen = ("yield_original", original_rollback_idx, rollback_node, int(yield_node))
                     break
+                # In a crossing only an already committed approach fixes the other vehicle's order.
+                if (low_ref < len(s.path) - 1 and high_ref is not None
+                        and (conflict.type == ConflictType.NODE_OPPOSITE
+                             or high_ref <= self.timeline_engine.rms_replan_start_indices.get(high_id, 0))
+                        and self.resources.contains(high_path[high_ref:], rollback_node)):
+                    lead = self.timeline_engine.timelines[high_id]
+                    start = low_action_start + self._path_travel_time(to_rollback_path, st_low.speed)
+                    clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
+                    end = (t_conf if clear is None else clear) + self.safety_interval
+                    if end > start and any(w.path_index >= high_ref and w.start <= end and w.end >= start
+                            for w in self.resources.windows_at(lead.node_windows, rollback_node)):
+                        if chosen is None:
+                            chosen = ("wait_original", original_rollback_idx, rollback_node, None)
+                        continue
                 chosen = ("wait_original", original_rollback_idx, rollback_node, None)
                 break
 
         if chosen is None:
+            bypass = passage_order.bypass_visit(self, s, priority, action_idx, NoPathError)
+            if bypass is not None:
+                return bypass
             detail = "; ".join(rejected_reasons[:6])
             return self._mk_result(
                 agv_id=s.agv_id, priority=priority, strategy="reroute", status="failed",
@@ -1666,11 +1706,65 @@ class AGVReplanner:
         mode, rollback_idx, rollback_node, yield_node = chosen
         action_occ = self._node_occurrence_in_path(s.path, action_node, prefer_index=action_idx)
 
+        can_stop_short = (conflict is not None
+                          and conflict.type in (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING)
+                          and not conflict.time_info.get("terminal_head_on"))
+        if mode == "wait_original":
+            # Only an unissued approach can stop short. An opposite edge
+            # requiring a spatial maneuver still uses the selected retreat.
+            boundary = self.timeline_engine.rms_replan_start_indices.get(s.agv_id, 0)
+            idx = next((i for i in range(action_idx-1,boundary-1,-1)
+                        if s.path[i] == rollback_node), None)
+            if idx is not None:
+                start = self.timeline_engine.timelines[s.agv_id].leave_times[idx]
+                clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
+                end = (t_conf if clear is None else clear) + self.safety_interval
+                # A vehicle queued behind this issued turnout cannot force its holder out and back.
+                engine = self.timeline_engine
+                free = self._node_reservation_free_for_yield(rollback_node, start, end, s.agv_id)[0]
+                if (not free and high_ref is not None and idx == boundary == action_idx - 1
+                        and conflict.time_info.get("terminal_head_on") and not self.resources.contains(high_path, rollback_node)):
+                    locks = list(passage_order.locked_steps(engine))
+                    queued = {b for b, _, a, j in locks if a == s.agv_id and j == idx}
+                    free = (queued and not passage_order.blocked_chain(locks, s.agv_id, idx, high_id, high_ref)
+                            and all(w.agv_id in queued or w.agv_id == s.agv_id or w.end < start or w.start > end
+                                    for w in self.resources.windows_at(engine.node_occupy, rollback_node)))
+                if (end > start and high_ref is not None
+                        and free
+                        and self._control_region_free_for_yield(rollback_node, start,
+                            s.agv_id, start_time=start, end_time=end)[0]):
+                    return self.generate_wait_plan(s, priority, rollback_node, start, end,
+                        'wait before entering the unissued rollback section',
+                        action_occurrence=self._occurrence_at_index(s.path, idx))
+        direct = None
         if mode == "yield_original":
+            rollback_leg = list(rollback_entry_path) + list(reversed(original[rollback_idx:int(original_entry_idx)]))
+            high_clear, release_index = self._high_leave_node_time(high_agv, rollback_node, high_ref, with_visit=True) or (None, None)
+            # The proposed rollback may return to an earlier adjustable visit.
+            hold = action_idx - len(rollback_leg)
+            if (hold >= self.timeline_engine.rms_replan_start_indices.get(s.agv_id, 0)
+                    and s.path[hold] == yield_node and release_index is not None
+                    and s.path[hold+1:action_idx+1] == rollback_leg[::-1]):
+                start = self.timeline_engine.timelines[s.agv_id].leave_times[hold]
+                end = high_clear + self.safety_interval
+                if (start < end and np.isfinite(end)
+                        and self._node_reservation_free_for_yield(yield_node, start, end, s.agv_id)[0]
+                        and self._control_region_free_for_yield(yield_node, start, s.agv_id, start, end)[0]):
+                    return self.generate_wait_plan(s, priority, yield_node, start, end,
+                        'hold before the unissued return', self._occurrence_at_index(s.path, hold))
+            if can_stop_short:
+                direct = passage_order.direct_rollback_start(
+                    self, s, action_idx, rollback_leg, yield_node, high_id, release_index)
+            if direct is not None:
+                action_idx, action_node = direct, rollback_node
+                action_occ = self._occurrence_at_index(s.path, direct)
+                low_action_start = self.timeline_engine.timelines[s.agv_id].leave_times[direct]
+                high_clear = self.timeline_engine.timelines[high_id].unlock_times[release_index]
+                rollback_leg = [rollback_node]
+                original_entry_idx, rollback_entry_path = rollback_idx, rollback_leg
             new_path = self.build_rollback_avoidance_path_from_original(
                 s, action_idx, int(original_entry_idx), rollback_idx, int(yield_node), rollback_entry_path
             )
-            rollback_leg = list(rollback_entry_path) + list(reversed(original[rollback_idx:int(original_entry_idx)]))
             to_wait_path = rollback_leg + [int(yield_node)]
             back_path = [int(yield_node), int(rollback_node)]
             go_time = self._path_travel_time(to_wait_path, st_low.speed)
@@ -1680,7 +1774,6 @@ class AGVReplanner:
             if not np.isfinite(back_time):
                 back_time = 0.0
             wait_start = low_action_start + float(go_time)
-            high_clear = self._high_leave_node_time(high_agv, rollback_node, high_ref)
             if high_clear is None:
                 high_clear = t_conf
             wait_end = max(wait_start, float(high_clear) + float(self.safety_interval))
@@ -1697,7 +1790,7 @@ class AGVReplanner:
             if not np.isfinite(go_time):
                 go_time = 0.0
             wait_start = low_action_start + float(go_time)
-            high_clear = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref)
+            high_clear, release_index = self._high_leave_overlap_time(high_agv, overlap_nodes, high_ref, with_visit=True) or (None, None)
             if high_clear is None:
                 high_clear = t_conf
             wait_end = max(wait_start, float(high_clear) + float(self.safety_interval))
@@ -1729,7 +1822,7 @@ class AGVReplanner:
         yield_occ = self._occurrence_at_index(new_path, yield_idx) if yield_idx is not None else None
         resume_occ = self._occurrence_at_index(new_path, resume_idx) if resume_idx is not None else None
 
-        return self._mk_result(
+        result = self._mk_result(
             agv_id=s.agv_id, priority=priority, strategy="reroute", status="success",
             feasible=True, requested_strategy="rollback", wait_time=wait_dur, new_path=new_path,
             action_node=action_node, action_occurrence=action_occ, wait_node=wait_node,
@@ -1741,7 +1834,14 @@ class AGVReplanner:
             resume_node=rollback_node, resume_occurrence=resume_occ, resume_action_time=resume_action_time,
             reason=reason_text
         )
+        if direct is not None:
+            result.effective_time = low_action_start
+            result.reason = f"rollback: yield directly from {rollback_node} at {yield_node}"
+        if release_index is not None:
+            result.rollback_release = (high_id, tuple(self.timeline_engine.timelines[high_id].path), release_index)
+        return result
 
+    @timed_solver_method("local_reroute")
     def generate_local_reroute_plan(
             self,
             s: AGVState,
@@ -1782,7 +1882,7 @@ class AGVReplanner:
         high_path = high_agv.path if high_agv is not None else []
         # A clear action node already yields the passage; try waiting before moving away.
         if (high_agv is not None and conflict is not None and not conflict.time_info.get("terminal_head_on")
-                and self._can_actively_yield(s.agv_id)):
+                and reason != _REPEATED_WAIT_AVOIDANCE and self._can_actively_yield(s.agv_id)):
             high_ref = self._extract_conflict_path_index(conflict, high_agv.agv_id)
             future_nodes = self._high_priority_future_nodes_by_time(
                 high_path, high_agv.agv_id, conflict, high_ref)
@@ -1803,6 +1903,12 @@ class AGVReplanner:
                                 s, priority, action_node, start, end,
                                 reason="local avoidance: wait at clear action node",
                                 action_occurrence=self._occurrence_at_index(s.path, action_idx))
+        conflict_start = self._conflict_start_time(conflict)
+        departure = self.timeline_engine.local_yield_departure(st_low, conflict_start)
+        if (reason == _REPEATED_WAIT_AVOIDANCE and st_low.current_position_type == "node"
+                and st_low.path_index == 0 and not conflict.time_info.get("deadlock")
+                and self.timeline_engine.map_data.get('rms_context', {}).get('realtime_replan')):
+            departure = max(departure, conflict_start)
         yield_node, err = self.find_local_yield_neighbor(
             action_node,
             high_path,
@@ -1810,7 +1916,8 @@ class AGVReplanner:
             conflict=conflict,
             high_agv_id=(high_agv.agv_id if high_agv is not None else None),
             low_agv_id=s.agv_id,
-            low_original_path=getattr(s, "original_path", None)
+            low_original_path=getattr(s, "original_path", None),
+            action_leave_time=departure
         )
         if yield_node is None:
             # action-node 无可避让点时，不再降级等待，改为后退避让。
@@ -1908,7 +2015,6 @@ class AGVReplanner:
 
         # 若需要“高优先级通过后再恢复”，则补充等待窗口
         if require_high_pass_yield_before_resume and high_agv is not None and conflict is not None:
-            departure = self.timeline_engine.local_yield_departure(st_low, self._conflict_start_time(conflict))
             ws, we, ra, _, _ = self.timeline_engine.calc_wait_until_high_pass_yield_or_action(
                 conflict_time_info=conflict.time_info,
                 high_agv_id=high_agv.agv_id,
@@ -1919,6 +2025,17 @@ class AGVReplanner:
                 strict_action_node=strict_action_node_pass,
                 action_departure=departure
             )
+            hold = action_prefer_idx - 1
+            rollback = getattr(self.timeline_engine, "rollback_priority_registry", {}).get(s.agv_id)
+            if (reason != _REPEATED_WAIT_AVOIDANCE and rollback and rollback["resume_node"] == action_node
+                    and rollback["source_conflict_id"] == conflict.conflict_id
+                    and hold >= self.timeline_engine.rms_replan_start_indices.get(s.agv_id, 0)
+                    and hold > 0 and s.path[hold-1:hold+1] == [action_node, yield_node]):
+                start = self.timeline_engine.timelines[s.agv_id].leave_times[hold]
+                if (start < we and self._node_reservation_free_for_yield(yield_node, start, we, s.agv_id)[0]
+                        and self._control_region_free_for_yield(yield_node, start, s.agv_id, start, we)[0]):
+                    return self.generate_wait_plan(s, priority, yield_node, start, we,
+                        'hold before the unissued return', self._occurrence_at_index(s.path, hold))
             if departure < self._conflict_start_time(conflict):
                 res.effective_time = departure
             res.wait_start_time = ws
@@ -1940,6 +2057,21 @@ class AGVReplanner:
             st_low: AGVStateAtTime
     ) -> ReplanResult:
         conflict_node = int(c.time_info.get("node_index", -1))
+        action = self.get_action_node(st_low)
+        boundary = self.timeline_engine.rms_replan_start_indices.get(low_agv.agv_id, 0)
+        if action is not None and self._can_actively_yield(low_agv.agv_id):
+            index = self._path_index_for_state_action(low_agv.path, st_low, action)
+            high_index = st_high.path_index
+            if (index is not None and index >= boundary and 0 <= high_index < len(high_agv.path)
+                    and not self.resources.contains(high_agv.path[high_index:], action)):
+                start, end = self.timeline_engine.wait_window_by_conflict_info(
+                    c.time_info, high_agv.agv_id, self.timeline_engine.low_ready_time_from_state(st_low),
+                    self.safety_interval)
+                if end > start + 1e-6:
+                    return self.generate_wait_plan(
+                        low_agv, "low", action, start, end,
+                        reason="head_on: action outside remaining priority route",
+                        action_occurrence=self._occurrence_at_index(low_agv.path, index))
         if c.time_info.get("terminal_head_on"):
             boundary = self.timeline_engine.rms_replan_start_indices.get(low_agv.agv_id, 0)
             if self.resources.contains(low_agv.path[boundary:], high_agv.path[-1]):
@@ -2083,6 +2215,22 @@ class AGVReplanner:
 
         # ===== 关键改动：先判“动作点是否冲突节点”，命中则优先避让 =====
         if conflict_node is not None and self.resources.key(action_node) == self.resources.key(conflict_node):
+            # A prior unissued turnout is temporarily occupied. Delay its departure
+            # at the locked origin instead of inserting the reverse maneuver.
+            engine = self.timeline_engine
+            route = engine.timelines[low_id]
+            i = engine.rms_replan_start_indices.get(low_id, 0)
+            j = self._extract_conflict_path_index(conflict, low_id)
+            if (j == i + 1 and j + 1 < len(route.path) and route.path[i] == route.path[j+1]
+                    and route.path[i] in engine.rms_execution_profiles.get(low_id, {}).get('locks', ())
+                    and not self.resources.contains(high_state.path, route.path[i])
+                    and any(a == low_id and h == j and b != high_id
+                            for b, a, h, g in passage_order.live(engine))):
+                _, end = engine.wait_window_by_conflict_info(conflict.time_info, high_id, 0., self.safety_interval)
+                if end > route.leave_times[i] and np.isfinite(end):
+                    return self.generate_wait_plan(low_state, 'low', route.path[i], route.leave_times[i], end,
+                        'cross: wait at adjustable boundary before reverse overlap',
+                        action_occurrence=self._occurrence_at_index(route.path, i))
             rr = self.generate_local_reroute_plan(
                 s=original_states[low_id],
                 st_low=low_at,
@@ -2121,8 +2269,12 @@ class AGVReplanner:
                          if self.resources.key(timeline.path[i]) not in occupied
                          and not self.node_to_control_region.get(timeline.path[i], 0)), None)
             if hold is None:
-                return self._mk_result(agv_id=aid, priority='low', strategy='wait', status='failed',
-                                       feasible=False, reason='terminal crossing: no adjustable wait before goal')
+                through = self.resources.path(self.timeline_engine.timelines[high_id].path)
+                if (self.resources.key(timeline.path[boundary]) in through
+                        or self.node_to_control_region.get(timeline.path[boundary], 0)):
+                    return self._mk_result(agv_id=aid, priority='low', strategy='wait', status='failed',
+                                           feasible=False, reason='terminal crossing: no adjustable wait before goal')
+                hold = boundary
             action_node = timeline.path[hold]
             occurrence = self._occurrence_at_index(timeline.path, hold)
             ws = float(timeline.leave_times[hold])
@@ -2352,6 +2504,20 @@ class AGVReplanner:
             low_at: AGVStateAtTime,
             original_states: Dict[int, AGVState]
     ) -> ReplanResult:
+        info = conflict.time_info
+        visit = self._extract_conflict_path_index(conflict, low_id)
+        action = low_at.path_index + int(low_at.current_position_type == 'edge')
+        if visit is not None and action >= visit:
+            # A fixed leader can force the earlier reservation to yield. Delay it before it locks this visit.
+            key = 'agv1_window' if info['agv1_id'] == low_id else 'agv2_window'
+            start = float(info[key][0])
+            low_at = self._normalize_predictive_action_state(
+                self.timeline_engine.locate_agv_at_time(low_id, start), start)
+            if low_at.path_index + int(low_at.current_position_type == 'edge') >= visit:
+                return self._mk_result(agv_id=low_id, priority='low', strategy='wait', status='failed',
+                                       feasible=False, new_path=original_states[low_id].path[:],
+                                       reason='same_direction: no adjustable wait before the reserved visit')
+            info = dict(info, conflict_start=start)
         action_node = self.get_action_node(low_at)
         if action_node is None:
             return self._mk_result(
@@ -2362,7 +2528,7 @@ class AGVReplanner:
 
         low_ready = self.timeline_engine.low_ready_time_from_state(low_at)
         ws, we = self.timeline_engine.wait_window_by_conflict_info(
-            conflict_time_info=conflict.time_info,
+            conflict_time_info=info,
             high_agv_id=high_id,
             low_ready_time=low_ready,
             safety_interval=self.safety_interval
@@ -2459,7 +2625,7 @@ class AGVReplanner:
             require_high_pass_yield_before_resume=False
         )
 
-        if getattr(res, "requested_strategy", "") == "rollback":
+        if getattr(res, "requested_strategy", "") in ("rollback", "wait"):
             return res
 
         if (res.status == "failed") or (not res.new_path) or (res.yield_node is None):
@@ -2536,114 +2702,9 @@ class AGVReplanner:
             low_entry_node=low_entry_node, low_enter_time=low_enter, high_exit_time=high_exit
         )
 
-    def _forward_yield_before_rollback(
-            self, conflict: ConflictDetail, states: Dict[int, AGVState],
-            high_id: int, low_id: int, low_at: AGVStateAtTime
-    ) -> Optional[List[ReplanResult]]:
-        """Try a later action point on the low AGV's original path."""
-        if (conflict.type not in (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING)
-                or len(states) != 2 or len(self.timeline_engine.timelines) != 2
-                or not self._can_actively_yield(high_id) or not self._can_actively_yield(low_id)):
-            return None
-        high, low = states[high_id], states[low_id]
-        high_path, low_path = list(high.path), list(low.path)
-        if (len(high_path) < 3 or len(low_path) < 3
-                or low_path != list(low.original_path or [])
-                or int(self.node_to_control_region.get(high_path[0], 0)) <= 0):
-            return None
-        region = int(self.node_to_control_region[high_path[0]])
-        wait_idx = next((i for i in range(1, len(high_path) - 1)
-                         if int(self.node_to_control_region.get(high_path[i - 1], 0)) == region
-                         and int(self.node_to_control_region.get(high_path[i], 0)) == 0), None)
-        if wait_idx is None or wait_idx < self.timeline_engine.rms_replan_start_indices.get(high_id, 0):
-            return None
-        wait_node = int(high_path[wait_idx])
-        current_node = self.get_action_node(low_at)
-        if current_node is None or not self.resources.contains(high_path, current_node):
-            return None
-        current_idx = self._path_index_for_state_action(low_path, low_at, int(current_node))
-        if current_idx is None or current_idx < self.timeline_engine.rms_replan_start_indices.get(low_id, 0):
-            return None
-        if self.resources.contains(low_path[current_idx + 1:], high_path[-1]):
-            return None
-        # Keep a valid local maneuver. Returning to the other AGV's destination
-        # is not valid, even if a neighboring yield node is available.
-        if self.resources.key(current_node) != self.resources.key(high_path[-1]):
-            local_yield, _ = self.find_local_yield_neighbor(
-                int(current_node), high_path, low_at, conflict=conflict,
-                high_agv_id=high_id, low_agv_id=low_id,
-                low_original_path=low.original_path)
-            if local_yield is not None:
-                return None
-
-        high_tl = self.timeline_engine.timelines[high_id]
-        low_tl = self.timeline_engine.timelines[low_id]
-        stop_idx = next((i for i in range(current_idx + 1, len(low_path))
-                         if self.resources.key(low_path[i]) == self.resources.key(wait_node)), len(low_path))
-        for action_idx in range(current_idx + 1, stop_idx):
-            action_node = int(low_path[action_idx])
-            if (not self.resources.contains(high_path[wait_idx + 1:], action_node)
-                    or int(self.node_to_control_region.get(action_node, 0)) != 0
-                    or action_node in self.forbidden_nodes
-                    or any(int(self.node_to_control_region.get(int(node), 0)) != 0
-                           for node in low_path[current_idx:action_idx + 1])):
-                continue
-            action_at = AGVStateAtTime(
-                agv_id=low_id, current_position_type="node", current_node=action_node,
-                current_edge=None, edge_progress=None, path_index=action_idx,
-                path=low_path, speed=low.speed)
-            yield_node, _ = self.find_local_yield_neighbor(
-                action_node, high_path, action_at, conflict=conflict,
-                high_agv_id=high_id, low_agv_id=low_id,
-                low_original_path=low.original_path)
-            if (yield_node is None or self.resources.contains(high_path, yield_node)
-                    or int(yield_node) in low_path
-                    or int(self.node_to_control_region.get(int(yield_node), 0)) != 0
-                    or self.resources.contains(low_path[current_idx:action_idx + 1], wait_node)):
-                continue
-            go = self.timeline_engine.move_time(action_node, int(yield_node), low.speed)
-            back = self.timeline_engine.move_time(int(yield_node), action_node, low.speed)
-            if not np.isfinite(go) or not np.isfinite(back):
-                continue
-            action_time = float(low_tl.leave_times[action_idx])
-            yield_arrival = action_time + float(go)
-            high_wait_start = float(high_tl.leave_times[wait_idx])
-            high_wait_end = max(high_wait_start, yield_arrival + self.safety_interval)
-            high_goal_arrival = high_wait_end + max(
-                0.0, float(high_tl.arrival_times[-1] - high_tl.leave_times[wait_idx]))
-            low_wait_end = max(yield_arrival, high_goal_arrival + self.safety_interval)
-            free, _ = self._node_reservation_free_for_yield(
-                int(yield_node), yield_arrival, low_wait_end, low_id)
-            if not free:
-                continue
-            new_path = (low_path[:action_idx + 1] + [int(yield_node), action_node]
-                        + low_path[action_idx + 1:])
-            high_result = self.generate_wait_plan(
-                high, "high", wait_node, high_wait_start, high_wait_end,
-                "forward yield: wait for low AGV to reach avoidance node",
-                action_occurrence=self._occurrence_at_index(high_path, wait_idx))
-            low_result = self._mk_result(
-                agv_id=low_id, priority="low", strategy="reroute", status="success",
-                feasible=True, requested_strategy="reroute",
-                wait_time=low_wait_end - yield_arrival, new_path=new_path,
-                action_node=action_node,
-                action_occurrence=self._occurrence_at_index(new_path, action_idx),
-                wait_node=int(yield_node), yield_node=int(yield_node),
-                yield_occurrence=self._occurrence_at_index(new_path, action_idx + 1),
-                wait_start_time=yield_arrival, wait_end_time=low_wait_end,
-                yield_maneuver_time=float(go + back),
-                yield_wait_time=low_wait_end - yield_arrival,
-                yield_total_extra_time=float(go + back) + low_wait_end - yield_arrival,
-                resume_node=action_node,
-                resume_occurrence=self._occurrence_at_index(new_path, action_idx + 2),
-                resume_action_time=low_wait_end + float(back),
-                reason="forward yield: advance on original path before local avoidance")
-            low_result.effective_time = action_time
-            return [high_result, low_result]
-        return None
-
     def _handle_conflict_normal(self, conflict: ConflictDetail, states: Dict[int, AGVState], fixed_high_id=None) -> List[ReplanResult]:
         def _tag_source(rs: List[ReplanResult]) -> List[ReplanResult]:
+            passage_order.finish_encounter(self, conflict, rs)
             cid = str(getattr(conflict, "conflict_id", "") or "")
             c_agvs = list(getattr(conflict, "agv_ids", []) or [])
 
@@ -2679,7 +2740,10 @@ class AGVReplanner:
             for agv_id in conflict.agv_ids:
                 path_index = self._extract_conflict_path_index(conflict, agv_id)
                 boundary = self.timeline_engine.rms_replan_start_indices.get(int(agv_id), 0)
-                if agv_id in states and path_index is not None and path_index < boundary:
+                context = self.timeline_engine.map_data.get("rms_context", {})
+                robot = context.get("robot_name_by_agv_id", {}).get(agv_id)
+                has_issued = boundary > 0 or bool(context.get("running_task_map", {}).get(robot))
+                if agv_id in states and has_issued and path_index is not None and path_index <= boundary:
                     issued_ids.append(int(agv_id))
             if len(issued_ids) == 1:
                 fixed_high_id = issued_ids[0]
@@ -2725,11 +2789,15 @@ class AGVReplanner:
             low_at = self.timeline_engine.locate_agv_at_time(low_id, t_conf)
         low_at = self._normalize_predictive_action_state(low_at, t_conf)
 
-        if fixed_high_id is None and region_reversed:
-            forward_yield = self._forward_yield_before_rollback(
-                conflict, states, high_id, low_id, low_at)
-            if forward_yield is not None:
-                return _tag_source(forward_yield)
+        passage = None
+        if fixed_high_id is None and not (elevator_locked or rollback_locked or region_reversed):
+            passage = passage_order.passage_leader(self, conflict, states)
+            if passage is not None and self._can_actively_yield(low_id) and self._can_actively_yield(high_id):
+                if passage != high_id:
+                    high_id, low_id = low_id, high_id
+                    high_at, low_at = low_at, self._normalize_predictive_action_state(high_at, t_conf)
+            else:
+                passage = None
 
         # For crossing conflicts, prefer an adjustable AGV whose action node
         # is outside the conflict node. Preserve existing protected priorities.
@@ -2765,12 +2833,13 @@ class AGVReplanner:
                             new_path=states[high_id].path[:], action_node=high_action_node,
                             reason="高优先级保持原路径")
                         return _tag_source([keep, wait])
-                high_id, low_id = low_id, high_id
-                high_at, low_at = low_at, high_action_at
+                if passage is None:
+                    high_id, low_id = low_id, high_id
+                    high_at, low_at = low_at, high_action_at
 
         # A yielding maneuver cannot return to another AGV's final destination.
         # Let the adjustable destination-bound AGV yield before it occupies it.
-        if (fixed_high_id is None
+        if (fixed_high_id is None and passage is None
                 and conflict.type in (ConflictType.NODE_CROSSING, ConflictType.NODE_OPPOSITE)
                 and not conflict.time_info.get("terminal_head_on")
                 and not elevator_locked and not rollback_locked and not region_reversed
@@ -2798,11 +2867,38 @@ class AGVReplanner:
             low_res = self.handle_head_on_conflict(
                 c=conflict, high_agv=states[high_id], low_agv=states[low_id], st_high=high_at, st_low=low_at
             )
+            if (low_res.status == 'failed' and low_res.requested_strategy == 'rollback'
+                    and fixed_high_id is None and passage is None
+                    and not (elevator_locked or rollback_locked or region_reversed)
+                    and self._can_actively_yield(high_id)
+                    and states[high_id].task_priority == states[low_id].task_priority):
+                return self._handle_conflict_normal(conflict, states, fixed_high_id=low_id)
         elif conflict.type == ConflictType.NODE_CROSSING:
             low_res = self.handle_cross_conflict(
                 conflict=conflict, low_id=low_id, high_id=high_id,
                 low_at=low_at, high_at=high_at, original_states=states
             )
+            if (low_res.status == 'failed' and low_res.requested_strategy == 'rollback'
+                    and fixed_high_id is None and passage is None
+                    and not (elevator_locked or rollback_locked or region_reversed)
+                    and self._can_actively_yield(high_id)
+                    and states[high_id].task_priority == states[low_id].task_priority):
+                # Only a vehicle still outside the shared approach can let the other one clear it.
+                engine = self.timeline_engine
+                route = engine.timelines[high_id]
+                boundary = engine.rms_replan_start_indices.get(high_id, 0)
+                entry = self._extract_conflict_path_index(conflict, high_id)
+                _, end = engine.wait_window_by_conflict_info(conflict.time_info, low_id, 0., self.safety_interval)
+                for i in range((entry or 0) - 1, boundary - 1, -1):
+                    node, start = route.path[i], route.leave_times[i]
+                    if start >= end or self.resources.contains(states[low_id].path, node):
+                        continue
+                    if (self._node_reservation_free_for_yield(node, start, end, high_id)[0]
+                            and self._control_region_free_for_yield(node, start, high_id, start, end)[0]):
+                        wait = self.generate_wait_plan(states[high_id], 'low', node, start, end,
+                            'cross: wait outside overlap after rollback failure',
+                            action_occurrence=self._occurrence_at_index(route.path, i))
+                        return _tag_source([wait])
         elif conflict.type == ConflictType.NODE_SAME_DIRECTION:
             high_res = None
             if fixed_high_id is None:
@@ -2828,6 +2924,14 @@ class AGVReplanner:
             return _tag_source(out)
 
         elif conflict.type == ConflictType.EDGE_OCCUPY:
+            # Only the vehicle still at an adjustable entry can yield on this edge.
+            if (fixed_high_id is None and not (elevator_locked or region_reversed)
+                    and not conflict.time_info.get("same_direction", True)
+                    and self._opposite_edge_entry_state(conflict, low_id) is None
+                    and self._can_actively_yield(high_id)
+                    and self._opposite_edge_entry_state(conflict, high_id) is not None):
+                high_id, low_id = low_id, high_id
+                high_at, low_at = low_at, high_at
             high_res = None
             if fixed_high_id is None:
                 high_res = self._mk_result(
@@ -2864,8 +2968,53 @@ class AGVReplanner:
         out = ([high_res] if high_res is not None else []) + [low_res]
         return _tag_source(out)
 
+    def _break_station_deadlock(self, conflict, states):
+        engine = self.timeline_engine
+        cycle = conflict.agv_ids
+        ctx = engine.map_data['rms_context']
+
+        def ready_time(agv):
+            i = engine.rms_replan_start_indices.get(agv, 0)
+            fixed = engine.rms_execution_profiles.get(agv, {}).get('fixed_waits', {})
+            return engine.timelines[agv].arrival_times[i] + fixed.get(i, 0.)
+
+        for k, low in sorted(enumerate(cycle), key=lambda item: ready_time(item[1])):
+            if low not in states or not self._can_actively_yield(low):
+                continue
+            path = states[low].path
+            index = engine.rms_replan_start_indices.get(low, 0)
+            ready = ready_time(low)
+            if engine.get_active_rollback_info(low, ready):
+                continue
+            high = cycle[k-1]  # Free the lock required by the preceding vehicle.
+            blocked = passage_order._other_station_locks(engine, ctx['robot_name_by_agv_id'][low])
+            result = passage_order.bypass_visit(self, states[low], 'low', index+1, NoPathError)
+            if result is None and self.resources.key(path[index]) != self.resources.key(engine.timelines[high].path[-1]):
+                state = self._normalize_predictive_action_state(engine.locate_agv_at_time(low, ready), ready)
+                result = self.generate_local_reroute_plan(
+                    states[low], state, 'low', _REPEATED_WAIT_AVOIDANCE,
+                    states.get(high) or AGVState(high, engine.timelines[high].path, engine.timelines[high].speed),
+                    conflict, require_high_pass_yield_before_resume=True)
+            if (result and result.status == 'success' and result.strategy == 'reroute'
+                    and result.new_path[:index+1] == path[:index+1]
+                    and len(result.new_path) > index + 1 and result.new_path[index+1] not in blocked
+                    and self._topology_valid_replan_path(result, states[low].speed)):
+                result.source_conflict_agv_ids = [low, high]
+                result.source_conflict_id = conflict.conflict_id
+                result.conflict_start = ready
+                result.effective_time = ready
+                result.reason = 'station deadlock: ' + result.reason
+                # Break ties in release order so the same delay is not propagated one pair at a time.
+                order = (cycle[k+1:] + cycle[:k])[::-1]
+                self._unlock_pairs = deque(zip([low] + order, order))
+                return [result]
+        raise RuntimeError(f'No feasible exit from locked stations for AGVs {cycle}')
+
+    @timed_solver_method("strategy_dispatch")
     def handle_conflict(self, conflict: ConflictDetail, states: Dict[int, AGVState]) -> List[ReplanResult]:
-        """Run normal rules first; only confirmed local oscillations use the escape rule."""
+        """Handle a confirmed lock cycle or dispatch the ordinary pair conflict."""
+        if conflict.description == 'STATION_DEADLOCK':
+            return self._break_station_deadlock(conflict, states)
         if conflict.type == ConflictType.NODE_TERMINAL_OCCUPANCY:
             from wireless.terminal_occupancy import handle_terminal_wait
             return handle_terminal_wait(self, conflict, states)
@@ -2899,6 +3048,21 @@ class AGVReplanner:
         if fixed_ids:
             moving_ids = [int(a) for a in conflict.agv_ids if int(a) in states]
             if not moving_ids:
+                if conflict.type not in (ConflictType.NODE_SAME_DIRECTION, ConflictType.NODE_CROSSING):
+                    return []
+                # Re-evaluate the constraint on the confirmed snapshot.
+                # A fixed queue may only satisfy it without a path or wait change.
+                pair = {}
+                for aid in fixed_ids:
+                    tl = self.timeline_engine.timelines[aid]
+                    pair[aid] = AGVState(aid, list(tl.path), tl.speed, list(tl.path))
+                evaluated = self._handle_conflict_normal(conflict, pair)
+                if any(r.strategy == 'wait' and r.status == 'success'
+                       and r.wait_start_time is not None and r.wait_end_time == r.wait_start_time
+                       for r in evaluated) and all(r.strategy in ('wait', 'keep') and not r.wait_time
+                       and r.new_path == pair[r.agv_id].path for r in evaluated):
+                    return evaluated
+                return []
                 return []
             fixed_id, moving_id = fixed_ids[0], moving_ids[0]
             if not self._can_actively_yield(moving_id):
@@ -2914,7 +3078,10 @@ class AGVReplanner:
         results = self._handle_conflict_normal(conflict, states)
         # This wait deliberately stays outside the shared route; repeated
         # conflicts can extend it without forcing the vehicle into a detour.
-        if any(r.reason in (
+        cycle = passage_order.wait_deadlock(self, results)
+        if cycle:
+            conflict.time_info['deadlock'] = cycle
+        if not cycle and any(r.reason in (
                 "head_on: wait at adjustable boundary before shared route",
                 "cross: wait at adjustable boundary before reverse overlap",
                 "local avoidance: wait at clear action node",
@@ -2924,7 +3091,7 @@ class AGVReplanner:
             return results
         oscillating = self._record_local_conflict(conflict)
 
-        if (
+        if not cycle and (
                 not oscillating
                 or conflict.type not in (
                     ConflictType.NODE_OPPOSITE,
@@ -2943,14 +3110,14 @@ class AGVReplanner:
             None
         )
         if (
-                high_result is None
-                or low_result is None
+                low_result is None
                 or str(getattr(low_result, "strategy", "")) != "wait"
         ):
             self._record_active_local_yield_order(conflict, results)
             return results
 
-        high_id, low_id = int(high_result.agv_id), int(low_result.agv_id)
+        low_id = int(low_result.agv_id)
+        high_id = next(a for a in conflict.agv_ids if a != low_id)
         if high_id not in states or low_id not in states:
             self._record_active_local_yield_order(conflict, results)
             return results
@@ -2982,7 +3149,7 @@ class AGVReplanner:
         replacement.source_conflict_id = str(getattr(conflict, "conflict_id", "") or "")
         replacement.source_conflict_agv_ids = [int(x) for x in conflict.agv_ids]
         replacement.conflict_start = conflict_time
-        output = [high_result, replacement]
+        output = ([high_result] if high_result is not None else []) + [replacement]
         self._record_active_local_yield_order(conflict, output)
         return output
 
@@ -3091,6 +3258,14 @@ class AGVReplanner:
         first_conflict = getattr(conflicts, "earliest_conflict", None)
         if first_conflict is None:
             first_conflict = min(conflicts, key=_sort_key)
+
+        while getattr(self, '_unlock_pairs', None):
+            owner, follower = self._unlock_pairs.popleft()
+            pair = next((c for c in conflicts if _sort_key(c) == _sort_key(first_conflict)
+                         and set(c.agv_ids) == {owner, follower}), None)
+            if pair:
+                first_conflict = pair
+                break
 
         results = self.handle_conflict(first_conflict, states)
         if not results:

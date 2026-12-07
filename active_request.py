@@ -60,6 +60,7 @@ async def handle_active_request(request: Request, resolve):
     trace.mark("收到请求")
     try:
         raw_body = await request.body()
+        trace.mark("请求体读取完成")
         try:
             active_request_body_log(
                 raw_body, request_id=trace.request_id, received_at=received_at,
@@ -68,6 +69,8 @@ async def handle_active_request(request: Request, resolve):
             )
         except Exception as exc:
             trace.mark("完整主动规划请求日志写入失败", ok=False, error=str(exc))
+        else:
+            trace.mark("原始请求日志写入完成")
         payload = await request.json()
         trace.mark(
             "规划任务数据接收成功",
@@ -94,7 +97,7 @@ async def handle_active_request(request: Request, resolve):
         return JSONResponse(status_code=400, content={"status": "failed", "info": f"请求 JSON 无法解析：{exc}；请检查请求格式"})
 
     try:
-        return await accept(payload, trace, received_at)
+        return await accept(payload, trace, received_at, validated=True)
     except CONTRACT_ERRORS as exc:
         # The multi-vehicle preview can detect a semantic input error after validation.
         return _invalid_input(trace, exc)

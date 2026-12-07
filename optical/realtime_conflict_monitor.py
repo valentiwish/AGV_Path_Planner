@@ -320,7 +320,7 @@ class RealtimeConflictMonitor:
         safety_interval: float = 2.0,
         occupy_ahead: int = 2,
         execute_replan: bool = False,
-        max_replan_attempts: int = 40,
+        max_replan_attempts: int = 100,
         verbose: bool = True,
     ):
         self.source_map_data = map_data
@@ -805,6 +805,7 @@ class RealtimeConflictMonitor:
         context = map_data['rms_context']
         context['active_execution_prefixes'] = {}
         context['planning_time_context'] = None
+        context['realtime_replan'] = True
         context['elevator_state_by_agv_id'] = dict(realtime_input.elevator_state_by_agv_id)
         robots_by_id = {int(r['id']): r for r in realtime_input.robots_data}
         tasks_by_id = {int(t['id']): t for t in realtime_input.tasks_data}
@@ -2267,7 +2268,7 @@ class RealtimeConflictMonitor:
         status: str = "success",
         info: Optional[str] = None,
         output_timeline=None,
-    ) -> Optional[int]:
+    ) -> Tuple[Optional[int], Optional[str]]:
         """2.3.5 final callback for the acknowledged realtime planning session.
 
         Only fires when RDS is configured and callbacks are enabled; failures
@@ -2280,7 +2281,7 @@ class RealtimeConflictMonitor:
                 ok=False,
                 reason="RDS 回调被禁用或未配置",
             )
-            return None
+            return None, None
         try:
             results = []
             if status == "success":
@@ -2344,19 +2345,22 @@ class RealtimeConflictMonitor:
                 f"2.3.5 replan callback sent: agv={sorted({int(a) for a in agv_ids})} "
                 f"http={response['httpStatus']}"
             )
-            if status == 'success':
+            acknowledged = response['payload']['status']
+            if acknowledged == 'success':
+                from optical.rms_execution_timeline import passage_session
+                passage_session.accept(output_timeline, results)
                 ids = set(agv_ids)
                 context = self.source_map_data['rms_context']
                 context['deferred_region_waits'] = (
                     [record for record in context.get('deferred_region_waits', []) if record['agv'] not in ids]
                     + [record for record in getattr(self, '_calculated_resource_waits', []) if record['agv'] in ids])
-            return response["httpStatus"]
+            return response["httpStatus"], acknowledged
         except Exception as exc:
             trace_step(
                 "← 2.3.5 应答", ok=False, error=f"{type(exc).__name__}: {exc}"
             )
             diagnostics.append(f"2.3.5 replan callback failed (non-fatal): {exc}")
-            return None
+            return None, None
 
     def _preview_wait_renewals(self, realtime_input, infos, timeline, starts, diagnostics, iterations):
         """Preview only waits that could expire during the ordinary scope handshake."""
@@ -2394,10 +2398,11 @@ class RealtimeConflictMonitor:
                 if plan.timelines[aid].path == timeline.timelines[aid].path
                 and plan.timelines[aid].leave_times[0] > timeline.timelines[aid].leave_times[0] + EPS}
 
-    def _replan_key_data(self, payload: dict, agv_ids) -> Dict[str, Any]:
+    def _replan_key_data(self, payload: dict, agv_ids, robot_map=None) -> Dict[str, Any]:
         """Return the four agreed inputs used to reconfirm calculated robotIds."""
         data = payload['data']
-        robot_map = self.source_map_data['rms_context']['robot_name_by_agv_id']
+        if robot_map is None:
+            robot_map = self.source_map_data['rms_context']['robot_name_by_agv_id']
         robot_ids = set()
         for agv_id in agv_ids:
             robot = robot_map.get(int(agv_id), robot_map.get(str(agv_id)))
@@ -2457,8 +2462,12 @@ class RealtimeConflictMonitor:
                 previous_timeline=self.timeline_engine if self.history else self.baseline_timeline,
             )
             diagnostics.extend(realtime_input.map_data.get("rms_context", {}).get("diagnostics", []) or [])
+            from optical.rms_execution_timeline import passage_session, remaining_nav_wait_seconds, UNKNOWN_REGION_RENEWAL_WAIT
+            passages = passage_session.observe(payload['data'], received_at, realtime_input.map_data)
+            robot_map = realtime_input.map_data['rms_context']['robot_name_by_agv_id']
             candidate = getattr(self, '_replan_scope_candidate', None)
             released_waits = candidate.get('released_waits', {}) if candidate else {}
+            confirmed = False
             region_change_before = None
             if pending is None and candidate is not None:
                 self._replan_scope_candidate = None
@@ -2469,21 +2478,14 @@ class RealtimeConflictMonitor:
                     and aid in profiles and profiles[aid]['path'][:2] == waiting_path
                     for aid, (owner, edge, waiting_path, release) in candidate.get('renewals', {}).items()
                 )
-                if (renewal_due and candidate['key_data'] == self._replan_key_data(payload, candidate['agv_ids'])
+                if (renewal_due and all(i in robot_map for i in candidate['agv_ids'])
+                        and candidate['key_data'] == self._replan_key_data(payload, candidate['agv_ids'], robot_map)
+                        and candidate['dependencies'] == passages.dependencies(candidate['agv_ids'], robot_map)
                         and not any(point in payload['data']['lockedStations'] for point in released_waits)):
-                    # Save the confirmed frame before RMS freezes the robots.
-                    confirmed_payload = deepcopy(payload)
-                    pending = self._notify_replan_start(
-                        realtime_input, candidate['agv_ids'], diagnostics,
-                        phase=candidate['phase'],
-                    )
-                    if pending is not None:
-                        pending['payload'] = confirmed_payload
-                        pending['received_at'] = float(received_at)
-                        diagnostics.append('key data unchanged; formal planning uses the saved notification snapshot')
+                    confirmed = True
                 else:
                     diagnostics.append('key data changed; recompute robot scope with this snapshot')
-                    region_change_before = candidate.get('region_change_before')
+                region_change_before = candidate.get('region_change_before')
             from optical.rms_execution_timeline import apply_parked_locks
             context = realtime_input.map_data['rms_context']
             stationary_locks = {
@@ -2713,10 +2715,36 @@ class RealtimeConflictMonitor:
                     previous_areas=region_change_before,
                     released_waits=released_waits,
                 )
+                resource_triggers.extend(passages.triggers(
+                    realtime_input, timeline, ConflictDetail, ConflictType,
+                    remaining_nav_wait_seconds, UNKNOWN_REGION_RENEWAL_WAIT))
                 conflicts.extend(resource_triggers)
                 diagnostics.extend('resource trigger: ' + trigger.description for trigger in resource_triggers)
             detected_conflicts = list(conflicts)
             replan_triggers = forbidden_conflicts + detected_conflicts
+            # A new conflict entirely outside the proposed scope needs a fresh full preview.
+            # Only freeze a still-needed scope, before running the formal solver.
+            if confirmed:
+                checked = set(candidate['agv_ids'])
+                def covers_conflict(c):
+                    if c.type != ConflictType.NODE_SAME_DIRECTION:
+                        return not checked.isdisjoint(c.agv_ids)
+                    # A visit in the issued prefix cannot be delayed by changing its suffix.
+                    return any(c.time_info.get(key + '_id') in checked and
+                               c.time_info.get(key + '_path_index', -1) > timeline.rms_replan_start_indices.get(c.time_info[key + '_id'], 0)
+                               for key in ('agv1', 'agv2'))
+                if ((replan_triggers or candidate.get('renewals'))
+                        and all(covers_conflict(c) for c in replan_triggers)):
+                    # Save the confirmed frame before RMS freezes the robots.
+                    confirmed_payload = deepcopy(payload)
+                    pending = self._notify_replan_start(
+                        realtime_input, candidate['agv_ids'], diagnostics,
+                        phase=candidate['phase'],
+                    )
+                    if pending is not None:
+                        pending['payload'] = confirmed_payload
+                        pending['received_at'] = float(received_at)
+                        diagnostics.append('key data unchanged; formal planning uses the saved notification snapshot')
             pre_replan_timeline = deepcopy(timeline)
             replan_attempts = 0
             conflict_replan_results: List[Dict[str, Any]] = []
@@ -2730,6 +2758,8 @@ class RealtimeConflictMonitor:
                 timeline, full_results, replan_attempts = self._run_complete_planning(
                     realtime_input, agv_infos, execution_start_by_agv, diagnostics, replan_iterations,
                     planning_agv_ids=planning_ids)
+                if pending and self._changed_nav_result_agv_ids(agv_infos, timeline) - set(pending['agv_ids']):
+                    raise RMSInputError('planner changed a queue outside the confirmed scope')
                 self.timeline_engine = timeline
                 conflicts = []  # The complete solver verifies its final conflict set.
                 conflict_replan_results = [self._serialize_replan_result(
@@ -2818,7 +2848,7 @@ class RealtimeConflictMonitor:
                 self._commit_replanned_timelines(timeline, execution_start_by_agv, pending['agv_ids'])
                 self.timeline_engine = timeline
                 selected_timeline = timeline
-                callback_http = self._send_internal_replan_callback(
+                callback_http, acknowledged = self._send_internal_replan_callback(
                     realtime_input, pending['agv_ids'], pending['robot_ids'], boundaries,
                     task_id=pending['task_id'],
                     processing_time=f"{int(round((time.time() - float(received_at)) * 1000))}ms",
@@ -2828,6 +2858,12 @@ class RealtimeConflictMonitor:
                 if callback_http is not None and 200 <= callback_http < 300:
                     self._frozen_snapshot_scope = None
                     self._snapshot_not_before = time.time()
+                if acknowledged != 'success':
+                    self._restore_replan_commit_state(original_commit_state)
+                    self.timeline_engine = original_timeline_engine
+                    selected_timeline = None
+                    decision = 'REPLAN_FAILED'
+                    needs_replan = True
                 replan_callback_records.append({
                     "phase": pending['phase'], "task_id": pending['task_id'],
                     "agv_ids": list(pending['agv_ids']), "http_status": callback_http,
@@ -2845,7 +2881,8 @@ class RealtimeConflictMonitor:
                         'agv_ids': sorted(changed_agv_ids),
                         'phase': phase,
                         'renewals': renewals,
-                        'key_data': self._replan_key_data(payload, changed_agv_ids),
+                        'key_data': self._replan_key_data(payload, changed_agv_ids, robot_map),
+                        'dependencies': passages.dependencies(changed_agv_ids, robot_map),
                     }
                     self._replan_scope_candidate['released_waits'] = {
                         trigger.time_info['released_point']: trigger.time_info['released_owner']
@@ -2932,7 +2969,7 @@ class RealtimeConflictMonitor:
             failure_callback_http = None
             if pending is not None:
                 formal_started = True
-                failure_callback_http = self._send_internal_replan_callback(
+                failure_callback_http, _ = self._send_internal_replan_callback(
                     realtime_input, pending['agv_ids'], pending['robot_ids'], {},
                     task_id=pending['task_id'], processing_time=f"{int(round((time.time() - float(received_at)) * 1000))}ms",
                     diagnostics=diagnostics, status="failed",

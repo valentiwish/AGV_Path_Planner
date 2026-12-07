@@ -1,9 +1,10 @@
 # main.py
 from collections import defaultdict
+from planner_runtime import SolverTiming
 from optical.rds_http_interface_package.planner_settings import NODE_STAY_TIME
 
 from optical.astar_module import AStarPlanner, NoPathError
-from optical.conflict_module import ConflictDetector, ConflictType
+from optical.conflict_module import ConflictDetail, ConflictDetector, ConflictType
 from optical.replaning import AGVReplanner, AGVState
 from optical.timeline_engine import TimelineEngine, parse_replan_semantics
 from optical.output_module import OutputModule
@@ -31,11 +32,14 @@ def main(
         planning_source="active",
         fixed_agv_infos=None,
 ):
+    timing = SolverTiming(algorithm_log, planning_source)
+    timing.mark("solver_start")
     # 1) 输入
     if internal_planning_input is None:
         raise ValueError("Validated planning input is required; start the HTTP service with start_path_planner.ps1")
     robots_data, tasks_data, map_data = internal_planning_input.as_planner_tuple()
 
+    timing.part("unpack_input")
     # 2) 机器人-任务映射
     task_to_robot = {}
     robot_info_map = {}
@@ -47,9 +51,11 @@ def main(
         if agv_id is not None and task_id is not None:
             task_to_robot[task_id] = agv_id
 
+    timing.part("map_tasks")
     # 3) 任务按下发时间分批
     task_batches = group_tasks_by_release_time(tasks_data)
     if not task_batches:
+        timing.mark("no_tasks")
         print("[INFO] 无可用任务，结束。")
         return
     all_release_tasks = []
@@ -59,9 +65,13 @@ def main(
 
     from optical.rms_execution_timeline import idle_resource_conflicts
 
+    timing.part("batch_tasks")
     # 4) 初始化模块
-    from optical.rms_execution_timeline import apply_parked_locks
+    from optical.rms_execution_timeline import apply_parked_locks, passage_session
+    from passage_order import initial_route
+    from passage_order import record, station_deadlock
     context = map_data.get('rms_context', {})
+    passages = passage_session.snapshot(context)
     stationary_locks = {
         map_data['node_names'][task['goal']]: task.get('rms_robot_name')
         for task in tasks_data
@@ -82,6 +92,7 @@ def main(
         task.get('rms_robot_name') for task in tasks_data
         if any(node != task['start'] for node in [*task.get('waypoints', []), task['goal']])
     ), stationary_locks=stationary_locks)
+    timing.part("parked_locks")
     planner = AStarPlanner(map_data)
     shared_timeline = TimelineEngine(map_data, occupy_ahead=2)
     detector = ConflictDetector(
@@ -99,6 +110,7 @@ def main(
         timeline_engine=shared_timeline,
         region_index=region_index,
     )
+    detector.stage_timing = replanner.stage_timing = timing
     replanner.task_specs = {}
 
     if planning_source == "realtime":
@@ -130,6 +142,7 @@ def main(
 
         batch_agv_infos = []
 
+        timing.part("init_modules")
         # 6.1 批次内任务一起规划并接入
         for task in batch_tasks:
             task_id = task.get("id")
@@ -146,6 +159,7 @@ def main(
             speed = float(robot.get("speed", 1.0))
 
             execution = task.get('rms_execution_profile')
+            timing.part("prepare_tasks")
             ride_tail = (execution['path'][execution['boundary']:]
                          if execution and execution.get('committed_ride') else [])
             try:
@@ -159,8 +173,10 @@ def main(
                     path, cost, explored = [task['start']], 0.0, 0
                 else:
                     from optical.rms_execution_timeline import find_path_avoiding_idle_regions
-                    path, cost, explored = find_path_avoiding_idle_regions(map_data, task, planner)
+                    path, cost, explored = initial_route(passages, map_data, task, planner, find_path_avoiding_idle_regions)
             except NoPathError as exc:
+                timing.part("initial_route")
+                timing.mark("initial_route_failed", f"agv={agv_id}")
                 names = map_data.get('node_names', [])
                 start_name = names[task['start']] if 0 <= task['start'] < len(names) else task['start']
                 goal_name = names[task['goal']] if 0 <= task['goal'] < len(names) else task['goal']
@@ -169,9 +185,11 @@ def main(
                     f"{start_name} 到 {goal_name} 不可达：{exc}"
                 ) from exc
             except Exception as e:
+                timing.part("initial_route")
                 print(f"[WARN] AGV {agv_id} 任务 {task_id} 规划失败: {e}")
                 continue
 
+            timing.part("initial_route")
             if execution is not None:
                 prefix = map_data['rms_context']['active_execution_prefixes'].get(agv_id, [])
                 path = list(prefix[:-1]) + list(path)
@@ -207,6 +225,8 @@ def main(
                 "rms_replan_start_index": execution['boundary'] if execution else 0,
             })
 
+            timing.part("bind_execution_prefix")
+
         # 6.2 将本批次 AGV 一次性加入时间线
         # 说明：这里用“当前已有时间线 + 本批次”重建一次，以保证同批次一起进入，且与一次性下发一致
         if batch_agv_infos:
@@ -225,8 +245,11 @@ def main(
             all_agv_infos.extend(batch_agv_infos)
 
             shared_timeline.build_initial(all_agv_infos, node_stay_time=node_stay_time, preserve_ledgers=True)
+            timing.part("initial_timeline")
             from optical.terminal_occupancy import plan_terminal_passage
-            plan_terminal_passage(replanner, agv_states, all_agv_infos, shared_timeline.rms_replan_start_indices, node_stay_time)
+            passages.prepare(replanner, agv_states, all_agv_infos, shared_timeline.rms_replan_start_indices,
+                             node_stay_time, plan_terminal_passage)
+            timing.part("terminal_passage")
             for info in batch_agv_infos:
                 if info.get('rms_execution_profile') is not None:
                     agv_id = info['id']
@@ -239,6 +262,7 @@ def main(
                                   f"fixed_prefix={tl.path[:boundary + 1]}")
 
         # 6.3 当前批次接入后，基于“当前全量状态”做闭环冲突检测/重规划
+        timing.mark("initial_paths_ready")
         for _ in range(max_iters):
             global_iter_no += 1
 
@@ -250,6 +274,7 @@ def main(
             agv_speeds = [shared_timeline.timelines[a].speed for a in agv_ids_sorted]
 
             try:
+                timing.part("prepare_detection")
                 conflicts = detector.detect_conflicts(
                     all_paths=all_paths,
                     agv_speeds=agv_speeds,
@@ -259,14 +284,21 @@ def main(
                     forbidden_zones=None,
                     rebuild_timeline=False
                 )
+                timing.part("path_conflicts")
                 resource_conflicts = idle_resource_conflicts(
                     shared_timeline, agv_states, map_data, handled_idle_resources)
+                deadlock = station_deadlock(shared_timeline, ConflictDetail, ConflictType)
+                if deadlock:
+                    conflicts = [deadlock, *conflicts]
                 if resource_conflicts:
                     conflicts = list(conflicts) + resource_conflicts
             except Exception as e:
+                timing.mark("detect_failed", f"iter={global_iter_no}")
                 print(f"[ITER {global_iter_no}] 冲突检测失败: {e}")
                 break
 
+            timing.part("idle_resource_check")
+            timing.mark("detect_done", f"iter={global_iter_no} conflicts={len(conflicts)}")
             final_conflicts = conflicts
 
             active_agv_ids = sorted(int(a) for a in agv_states.keys())
@@ -309,8 +341,10 @@ def main(
             }
 
             try:
+                timing.part("prepare_replan")
                 replan_results = replanner.replan_all(conflicts, states_for_replan)
             except Exception as e:
+                timing.mark("replan_failed", f"iter={global_iter_no}")
                 algorithm_log(f"[ITER {global_iter_no}] 重规划失败: {e}", level=40)
                 iteration_logs.append({
                     "iter": global_iter_no, "release_time": release_time,
@@ -321,6 +355,8 @@ def main(
                 })
                 break
 
+            timing.part("resolve_conflict")
+            timing.mark("replan_done", f"iter={global_iter_no}")
             final_replan_results = replan_results
 
             actual_replan_agv_ids = []
@@ -359,6 +395,7 @@ def main(
                 )
                 break
 
+            timing.part("record_strategy")
             try:
                 def _get(obj, key, default=None):
                     if isinstance(obj, dict):
@@ -406,11 +443,15 @@ def main(
                     )
 
             except Exception as e:
+                timing.mark("pair_gate_failed", f"iter={global_iter_no}")
                 print(f"[ITER {global_iter_no}] pair gate推进失败: {e}")
                 break
 
             try:
+                timing.part("advance_pair_gate")
                 shared_timeline.apply_replan_results(replan_results, default_node_stay_time=node_stay_time)
+                record(replanner, replan_results)
+                timing.part("apply_timeline")
                 rerouted = {result.agv_id for result in replan_results
                             if getattr(result, 'status', None) == 'success'
                             and getattr(result, 'strategy', None) == 'reroute'}
@@ -440,6 +481,7 @@ def main(
                 )
 
             except Exception as e:
+                timing.mark("timeline_failed", f"iter={global_iter_no}")
                 algorithm_log(f"[ITER {global_iter_no}] 时间线应用重规划失败: {e}", level=40)
                 break
 
@@ -455,7 +497,11 @@ def main(
                 if agv_id_r in agv_states and is_success and strategy in ("wait", "reroute") and new_path:
                     agv_states[agv_id_r].path = list(new_path)
 
+            timing.part("sync_robot_state")
+            timing.mark("timeline_applied", f"iter={global_iter_no}")
+
     def remaining_conflicts(checker, handled=()):
+        checker.stage_timing = timing
         timeline = checker.timeline_engine
         ids = sorted(timeline.timelines)
         conflicts = list(checker.detect_conflicts(
@@ -464,6 +510,9 @@ def main(
             node_stay_time=node_stay_time, safety_interval=replanner.safety_interval,
             rebuild_timeline=False)) if ids else []
         conflicts.extend(idle_resource_conflicts(timeline, agv_states, map_data, handled))
+        deadlock = station_deadlock(timeline, ConflictDetail, ConflictType)
+        if deadlock:
+            conflicts.append(deadlock)
         return conflicts
 
     # Finalize only successful oscillation escapes. Earlier encounters can shift later ones.
@@ -482,12 +531,14 @@ def main(
         departures = {agv: candidate.timelines[agv].leave_times[idx] for agv, (idx, _, _) in cuts.items()}
         algorithm_log(f"[ITER {iteration_logs[index]['iter']}] 缩短避让前互等，全车复检通过，AGV 离开时刻 {departures}")
 
+    timing.part("mutual_wait_review")
     # 7) 回填最终路径
     for agv_id, st in agv_states.items():
         task_id = agv_to_task.get(agv_id)
         if task_id in path_results:
             path_results[task_id]["path"] = st.path[:]
 
+    timing.part("commit_paths")
     # 8) 输出模块
     output = OutputModule(map_data, tasks_data, path_results, agv_to_task=agv_to_task)
     output.rms_execution_paths = output.build_rms_execution_paths(shared_timeline)
@@ -496,12 +547,16 @@ def main(
     if hasattr(output, "set_iteration_logs"):
         output.set_iteration_logs(iteration_logs)
 
+    timing.part("build_output")
     # 算法侧日志：主动规划请求触发重规划时，把完整重规划过程单独落盘
     # （与实时数据触发的重规划日志分开）。
     if planning_source == "active" and hasattr(output, "render_replan_process_log"):
+        timing.mark("report_start")
         active_replan_block = output.render_replan_process_log()
+        timing.mark("report_rendered")
         if active_replan_block:
             replan_active_log(active_replan_block)
+        timing.mark("report_done")
 
     if enable_output:
         output.print_simple_summary()
@@ -527,10 +582,13 @@ def main(
     }
     if planning_time_context is not None:
         planning_time_context.record_original_timelines(shared_timeline.timelines, map_data)
+    timing.part("record_execution_baseline")
     # A replacement timeline already passed the full check without the old pair gates.
+    timing.mark("final_check_start")
     if shared_timeline is detector.timeline_engine:
         final_conflicts = remaining_conflicts(detector, handled_idle_resources)
-    return {
+    timing.mark("final_check_done", f"iterations={global_iter_no} conflicts={len(final_conflicts)}")
+    result = {
         "map_data": map_data,
         "robots_data": robots_data,
         "tasks_data": tasks_data,
@@ -551,6 +609,8 @@ def main(
         "task_queues": map_data.get("rms_context", {}).get("nav_task_queue_map", {}),
         "planning_time_context": planning_time_context,
     }
+    timing.mark("result_ready")
+    return result
 
 
 def run_planning_internal(internal_planning_input, task_id, original_payload):

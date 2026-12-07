@@ -144,6 +144,8 @@ class _InitialNoPathRecovery:
                 inner = build_results_from_context(merged, context)
                 callback_result(task_id=scope['task_id'], active_payload=merged,
                                 inner_results=inner, processing_time='0ms', status='success')
+                from optical.rms_execution_timeline import passage_session
+                passage_session.accept(context['timeline_engine'], inner)
                 _configure_realtime_monitor(scope['task_id'], context, merged)
                 self.pending = None
                 decision = 'REPLAN_SUCCESS'

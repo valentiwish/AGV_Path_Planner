@@ -5,6 +5,7 @@ import threading
 from copy import deepcopy
 from typing import Any, Dict, Mapping, Optional, Sequence
 import httpx
+from planner_runtime import callback_client
 from optical.rds_http_interface_package.planner_config import rds_base_url as configured_rds_base_url
 from optical.rds_http_interface_package.rms_conversion_layer import build_callback_payload, validate_algorithm_results
 
@@ -76,13 +77,22 @@ def send_callback_payload(
     if not base:
         raise ResultCallbackError("RDS_BASE_URL is not configured")
     attempts = max(1, int(max_attempts))
-    owns_client = client is None
-    client = client or httpx.Client(timeout=timeout_seconds)
+    options = {}
+    client_started = time.perf_counter()
+    if client is None:
+        client = callback_client()
+        options["timeout"] = timeout_seconds
+    trace_step("回调客户端就绪", client_ms=round((time.perf_counter() - client_started) * 1000, 3))
     last_error = None
     try:
         for attempt in range(1, attempts + 1):
             try:
-                response = client.post(base + "/pathPlanning/getPathPlanningTask", json=payload)
+                post_started = time.perf_counter()
+                try:
+                    response = client.post(base + "/pathPlanning/getPathPlanningTask", json=payload, **options)
+                finally:
+                    trace_step("回调 HTTP 尝试结束", attempt=attempt,
+                               http_ms=round((time.perf_counter() - post_started) * 1000, 3))
                 if 200 <= response.status_code < 300:
                     try:
                         body = response.json()
@@ -118,6 +128,3 @@ def send_callback_payload(
     except ResultCallbackError as exc:
         trace_step("← 2.3.5 应答", ok=False, error=str(exc))
         raise
-    finally:
-        if owns_client:
-            client.close()

@@ -1915,25 +1915,40 @@ def to_internal_active(
     active_plan_received_at: Optional[float] = None,
     task_id: Optional[str] = None,
     default_speed: float = 1.0,
+    validated: bool = False,
+    stage_times=None,
 ):
-    """Convert the exact ten-field active request directly into planner input."""
-    validate_active_envelope(payload)
+    """Convert an active request. Only the validated HTTP preview skips revalidation."""
+    if not validated:
+        validate_active_envelope(payload)
+        if stage_times is not None:
+            stage_times.part("contract_validation")
     wire_data = deepcopy(payload["data"])
     data = _normalize_forbidden_paths_for_processing(payload)["data"]
+    if stage_times is not None:
+        stage_times.part("copy_normalize_input")
     converter = RMSRealtimeSnapshotConverter(default_speed=default_speed)
     diagnostics: List[str] = []
     normalized_edges, node_keys = converter._normalize_edges(data["pathList"], diagnostics)
     if diagnostics:
         algorithm_log("[TOPOLOGY] " + " | ".join(diagnostics))
+    if stage_times is not None:
+        stage_times.part("normalize_edges")
     map_data = converter._build_map(normalized_edges, node_keys)
+    if stage_times is not None:
+        stage_times.part("build_map")
     normalized_control_areas = converter._apply_full_control_areas(
         map_data, data["controlAreas"], diagnostics
     )
     converter._apply_forbidden_area(map_data, data["forbiddenArea"], diagnostics)
+    if stage_times is not None:
+        stage_times.part("apply_area_rules")
     robots_data, tasks_data, identity = converter._build_agents_and_tasks(
         agents=data["agents"], map_data=map_data, data=data
     )
 
+    if stage_times is not None:
+        stage_times.part("build_agents")
     lookup = map_data["node_id_by_group_and_name"]
     priorities: Dict[str, int] = {}
     target_stations: Dict[str, List[str]] = {}
@@ -1993,6 +2008,8 @@ def to_internal_active(
         priorities[str(robot)] = priority
         target_stations[str(robot)] = station_names
 
+    if stage_times is not None:
+        stage_times.part("execution_profiles")
     received_at = converter._optional_timestamp(
         active_plan_received_at, "active_plan_received_at"
     )
@@ -2033,6 +2050,8 @@ def to_internal_active(
     }
     from optical.rms_execution_timeline import business_roles
     map_data['rms_context']['business_roles'] = business_roles(wire_data)
+    if stage_times is not None:
+        stage_times.part("build_context")
     return InternalPlanningInput(robots_data, tasks_data, map_data, context)
 
 
@@ -2261,6 +2280,8 @@ def build_results_from_context(active_payload: Mapping[str, Any], context: Mappi
     Internal waits use the agreed four-occurrence wire representation; unknown
     region waits reserve the last five seconds as the renewal trigger segment.
     """
+    if context.get("final_conflicts"):
+        raise RMSInputError("active planning still has unresolved conflicts")
     validate_active_envelope(active_payload)
     data = active_payload["data"]
     map_data = context.get("map_data", {}) or {}
