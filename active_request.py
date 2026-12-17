@@ -1,5 +1,9 @@
 """Original active-request parsing, logging and error responses, shared once."""
+import asyncio
+import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 import traceback
 from typing import Any
 
@@ -15,6 +19,31 @@ from wireless.rds_http_interface_package.rms_conversion_layer import (
 from optical.rds_http_interface_package.rms_conversion_layer import ContractError as OpticalContractError
 
 CONTRACT_ERRORS = (WirelessContractError, OpticalContractError)
+
+
+# The original bytes stay immutable until the log sink has written them.
+# Limit queued requests. On congestion apply backpressure off the HTTP event loop.
+_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="active-request-log")
+_space = BoundedSemaphore(16)
+
+
+def _write(raw, fields):
+    try:
+        active_request_body_log(raw, **fields)
+    except Exception:
+        logging.getLogger(__name__).exception("active request log failed for %s", fields["request_id"])
+    finally:
+        _space.release()
+
+
+async def _enqueue(raw, **fields):
+    if not _space.acquire(blocking=False):
+        await asyncio.to_thread(_space.acquire)
+    try:
+        _writer.submit(_write, raw, fields)
+    except Exception:
+        _space.release()
+        raise
 
 
 def _exception_location(exc: BaseException) -> str:
@@ -62,7 +91,7 @@ async def handle_active_request(request: Request, resolve):
         raw_body = await request.body()
         trace.mark("请求体读取完成")
         try:
-            active_request_body_log(
+            await _enqueue(
                 raw_body, request_id=trace.request_id, received_at=received_at,
                 client_ip=trace.client_ip,
                 content_type=request.headers.get("content-type", "-"),
@@ -70,7 +99,7 @@ async def handle_active_request(request: Request, resolve):
         except Exception as exc:
             trace.mark("完整主动规划请求日志写入失败", ok=False, error=str(exc))
         else:
-            trace.mark("原始请求日志写入完成")
+            trace.mark("原始请求日志已入队")
         payload = await request.json()
         trace.mark(
             "规划任务数据接收成功",

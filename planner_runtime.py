@@ -128,9 +128,27 @@ class SolverTiming(StageTimes):
         super().__init__()
         self.start = self.previous = self.boundary
         self.previous_cpu = thread_time()
+        self.slowest_robot = None
         scope = _solver_scope.get() if source == "active" else None
         task, phase, self.request_start = scope or ("-", source, None)
+        self.phase = phase
         self.prefix = f"[TIMING] taskId={task} phase={phase} run={int(self.start * 1e9)}"
+
+    def start_profile(self, previous_stage):
+        """Close the preceding part and sample CPU only around selected work."""
+        self.part(previous_stage)
+        self.profile_cpu = thread_time()
+
+    def finish_profile(self, stage, robot=None):
+        start = self.boundary
+        self.part(stage)
+        cpu = thread_time() - self.profile_cpu
+        self.add(stage + "_cpu", cpu)
+        elapsed = self.boundary - start
+        if robot is not None and elapsed > self.parts.get("slowest_route", -1):
+            self.slowest_robot = robot
+            self.parts["slowest_route"] = elapsed
+            self.parts["slowest_route_cpu"] = cpu
 
     def mark(self, stage, details=""):
         now = perf_counter()
@@ -139,6 +157,9 @@ class SolverTiming(StageTimes):
                    if self.request_start is not None else "")
         parts = self.parts
         self.parts = {}
+        if self.slowest_robot is not None:
+            details = f"{details} slowest_route_robot={self.slowest_robot}".strip()
+            self.slowest_robot = None
         self.log(f"{self.prefix} stage={stage} step_ms={(now - self.previous) * 1000:.3f} "
                  f"step_cpu_ms={(cpu - self.previous_cpu) * 1000:.3f} "
                  f"solve_ms={(now - self.start) * 1000:.3f}{request} {details}".rstrip(), stage_parts=parts)

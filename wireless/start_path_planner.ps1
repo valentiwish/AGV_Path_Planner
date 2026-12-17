@@ -1,9 +1,11 @@
 ﻿# 启动 Path Planner HTTP 服务；地址和区域类型统一配置在 configs/runtime_config.json。
 
+[CmdletBinding()]
 param(
     [string]$LogFile = "",
     [string]$LogLevel = "INFO",
-    [switch]$NoCallback
+    [switch]$NoCallback,
+    [string]$PythonExe = 'python'
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,4 +41,5 @@ Write-Host "RDS_CALLBACK_DISABLED = $(if ($NoCallback) {'1'} else {'0'})"
 Write-Host "listen              = $($Config.listenHost):$($Config.listenPort)"
 if ($LogFile) { Write-Host "log file            = $LogFile" }
 
-python -m uvicorn planner_entry:app --app-dir "$Root\.." --host $Config.listenHost --port $Config.listenPort
+& $PythonExe -m uvicorn planner_entry:app --app-dir "$Root\.." --host $Config.listenHost --port $Config.listenPort
+exit $LASTEXITCODE

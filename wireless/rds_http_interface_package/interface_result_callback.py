@@ -2,7 +2,7 @@ from __future__ import annotations
 import os
 import time
 import threading
-from copy import deepcopy
+from collections import OrderedDict
 from typing import Any, Dict, Mapping, Optional, Sequence
 import httpx
 from planner_runtime import callback_client
@@ -14,7 +14,7 @@ from wireless.rds_http_interface_package.interface_logging import trace_step
 class ResultCallbackError(RuntimeError):
     pass
 
-_CALLBACK_PAYLOADS: Dict[str, Dict[str, Any]] = {}
+_CALLBACK_PAYLOADS = OrderedDict()
 _CALLBACK_LOCK = threading.RLock()
 
 
@@ -66,7 +66,21 @@ def send_callback_payload(
 ) -> Dict[str, Any]:
     # A retry must resend the first submitted result, including its elapsed time.
     with _CALLBACK_LOCK:
-        payload = deepcopy(_CALLBACK_PAYLOADS.setdefault(payload["taskId"], deepcopy(dict(payload))))
+        from planning.active import HISTORY_SECONDS
+        now = time.monotonic()
+        while _CALLBACK_PAYLOADS and next(iter(_CALLBACK_PAYLOADS.values()))[0] < now - HISTORY_SECONDS:
+            _CALLBACK_PAYLOADS.popitem(last=False)
+        key = payload["taskId"]
+        saved = _CALLBACK_PAYLOADS.get(key)
+        if saved is not None:
+            prior = saved[1]
+            if (payload["status"], payload["result"], payload.get("info")) != (
+                    prior["status"], prior["result"], prior.get("info")):
+                raise ResultCallbackError("same taskId cannot carry a different callback")
+            payload = prior
+            _CALLBACK_PAYLOADS.move_to_end(key)
+        _CALLBACK_PAYLOADS[key] = (now, dict(payload))
+        payload = dict(payload)
     trace_step(
         "→ 2.3.5 POST /pathPlanning/getPathPlanningTask",
         ok=None,
