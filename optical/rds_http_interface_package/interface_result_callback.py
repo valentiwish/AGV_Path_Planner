@@ -2,7 +2,7 @@ from __future__ import annotations
 import os
 import time
 import threading
-from collections import OrderedDict
+from copy import deepcopy
 from typing import Any, Dict, Mapping, Optional, Sequence
 import httpx
 from planner_runtime import callback_client
@@ -14,7 +14,7 @@ from optical.rds_http_interface_package.interface_logging import trace_step
 class ResultCallbackError(RuntimeError):
     pass
 
-_CALLBACK_PAYLOADS = OrderedDict()
+_CALLBACK_PAYLOADS: Dict[str, Dict[str, Any]] = {}
 _CALLBACK_LOCK = threading.RLock()
 
 
@@ -45,6 +45,18 @@ def callback_result(
                 error=f"{type(exc).__name__}: {exc}",
             )
             raise
+    return _send_checked_result(
+        task_id=task_id, processing_time=processing_time, inner_results=inner_results,
+        status=status, info=info, rds_base_url=rds_base_url, timeout_seconds=timeout_seconds,
+        max_attempts=max_attempts, client=client,
+    )
+
+
+def _send_checked_result(*, task_id, processing_time, inner_results, status="success",
+                         info=None, rds_base_url=None, timeout_seconds=5.0,
+                         max_attempts=1, client=None):
+    """The caller validated this exact result immediately before serialization."""
+    if status == "success":
         trace_step("输出结果契约校验通过", ok=True, robots=len(inner_results))
     payload = build_callback_payload(
         status=status,
@@ -66,21 +78,7 @@ def send_callback_payload(
 ) -> Dict[str, Any]:
     # A retry must resend the first submitted result, including its elapsed time.
     with _CALLBACK_LOCK:
-        from planning.active import HISTORY_SECONDS
-        now = time.monotonic()
-        while _CALLBACK_PAYLOADS and next(iter(_CALLBACK_PAYLOADS.values()))[0] < now - HISTORY_SECONDS:
-            _CALLBACK_PAYLOADS.popitem(last=False)
-        key = payload["taskId"]
-        saved = _CALLBACK_PAYLOADS.get(key)
-        if saved is not None:
-            prior = saved[1]
-            if (payload["status"], payload["result"], payload.get("info")) != (
-                    prior["status"], prior["result"], prior.get("info")):
-                raise ResultCallbackError("same taskId cannot carry a different callback")
-            payload = prior
-            _CALLBACK_PAYLOADS.move_to_end(key)
-        _CALLBACK_PAYLOADS[key] = (now, dict(payload))
-        payload = dict(payload)
+        payload = deepcopy(_CALLBACK_PAYLOADS.setdefault(payload["taskId"], deepcopy(dict(payload))))
     trace_step(
         "→ 2.3.5 POST /pathPlanning/getPathPlanningTask",
         ok=None,

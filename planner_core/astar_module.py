@@ -7,31 +7,6 @@ class NoPathError(ValueError):
     """No executable route under the current map constraints."""
 
 
-class DirectedNeighbors:
-    """Immutable edge data for one parsed topology. Dynamic masks remain per search."""
-
-    __slots__ = ("forward", "reverse", "minimum")
-
-    def __init__(self, topology):
-        forward = [[] for _ in topology.keys]
-        reverse = [[] for _ in topology.keys]
-        minimum = float("inf")
-        for (u, v), lengths in sorted(topology.lengths.items()):
-            if u == v:
-                continue
-            cost = float(min(lengths))
-            forward[u].append((v, cost))
-            reverse[v].append(u)
-            minimum = min(minimum, cost)
-        self.forward = tuple(map(tuple, forward))
-        self.reverse = tuple(map(tuple, reverse))
-        # Zero-cost virtual edges make a positive per-hop bound inadmissible.
-        self.minimum = minimum if np.isfinite(minimum) else 0.0
-
-    def __deepcopy__(self, memo):
-        return self
-
-
 class AStarPlanner:
     """
     优化版 A* 路径规划器（保持原接口不变）
@@ -44,24 +19,28 @@ class AStarPlanner:
 
     def __init__(self, map_data: Dict):
         """初始化路径规划器"""
-        self.rows, self.cols = map_data['rows'], map_data['cols']
+        self.rows = map_data['rows']  # 20
+        self.cols = map_data['cols']  # 10
         self.total_positions = self.rows * self.cols
-        self.reachable, self.distance = map_data['reachable'], map_data['distance']
-        self.region_ids = map_data['region_ids']
-        self.control_region_ids = map_data['control_region_ids']
-        self.node_enabled = map_data['node_enabled']
-        self.edge_enabled = map_data['edge_enabled']
-        rules = map_data.get('station_rules')
-        self.no_transit = rules.no_transit if rules else frozenset()
-        graph = map_data.get('directed_neighbors')
-        if graph is None:
-            self._heuristic_scale = self._compute_min_positive_edge_cost()
-            self._static_neighbors = self._build_static_neighbors()
-            self._reverse_static_neighbors = self._build_reverse_static_neighbors()
-        else:
-            self._heuristic_scale = graph.minimum
-            self._static_neighbors = graph.forward
-            self._reverse_static_neighbors = graph.reverse
+
+        # 地图信息
+        self.reachable = map_data['reachable']                 # 200×200 (有向可达性)
+        self.distance = map_data['distance']                   # 200×200 (有向距离)
+        self.region_ids = map_data['region_ids']               # 20×10
+        self.control_region_ids = map_data['control_region_ids']  # 20×10
+        self.node_enabled = map_data['node_enabled']           # 20×10
+        self.edge_enabled = map_data['edge_enabled']           # 200×200 (有向边启用)
+
+        # 预计算 index -> (row, col)
+        self._index_to_pos = [(i // self.cols, i % self.cols) for i in range(self.total_positions)]
+
+        # 预计算启发函数缩放因子：全局最小正边权
+        self._heuristic_scale = self._compute_min_positive_edge_cost()
+
+        # 预构建“静态邻接表”（仅由reachable+distance>=0决定）
+        # 动态状态（node_enabled/edge_enabled）在搜索时过滤
+        self._static_neighbors = self._build_static_neighbors()
+        self._reverse_static_neighbors = self._build_reverse_static_neighbors()
         self._hop_heuristic_cache = {}
         self._enabled_neighbor_cache: Dict[int, List[Tuple[int, float]]] = {}
 
@@ -113,7 +92,7 @@ class AStarPlanner:
 
     def index_to_position(self, index: int) -> Tuple[int, int]:
         """将位置索引转换为行列坐标"""
-        return divmod(index, self.cols)
+        return self._index_to_pos[index]
 
     def manhattan_distance(self, index1: int, index2: int) -> float:
         """
@@ -156,7 +135,7 @@ class AStarPlanner:
 
     def is_node_enabled_by_index(self, index: int) -> bool:
         """通过索引检查节点是否启用"""
-        row, col = divmod(index, self.cols)
+        row, col = self._index_to_pos[index]
         return bool(self.node_enabled[row, col])
 
     def is_edge_enabled(self, from_index: int, to_index: int) -> bool:
@@ -202,6 +181,10 @@ class AStarPlanner:
     def find_path(self, start_index: int, goal_index: int) -> Tuple[List[int], float, int]:
         """使用A*算法寻找从起点到目标点的最短路径"""
 
+        # 检查起点和目标点是否相同
+        if start_index == goal_index:
+            return [start_index], 0.0, 0
+
         # 检查起点和目标点是否启用
         if not self.is_node_enabled_by_index(start_index):
             start_row, start_col = self.index_to_position(start_index)
@@ -210,10 +193,6 @@ class AStarPlanner:
         if not self.is_node_enabled_by_index(goal_index):
             goal_row, goal_col = self.index_to_position(goal_index)
             raise NoPathError(f"目标位置({goal_row},{goal_col})被禁用")
-
-        # Even a zero-distance request must have an enabled endpoint.
-        if start_index == goal_index:
-            return [start_index], 0.0, 0
 
         # 开放列表： (f_score, index, g_score)
         open_set = []
@@ -252,8 +231,6 @@ class AStarPlanner:
                 path.reverse()
                 return path, g_scores[current_index], explored_count
 
-            if current_index != start_index and current_index in self.no_transit:
-                continue
             # 扩展邻居
             for neighbor_index, move_cost in self.get_neighbors(current_index):
                 if neighbor_index in closed_set:

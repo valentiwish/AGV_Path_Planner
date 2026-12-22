@@ -3,12 +3,9 @@ from planner_runtime import timed_solver_method
 from typing import Dict, List, Tuple, Optional
 from dataclasses import dataclass, replace
 from enum import Enum
-import logging
 from collections import defaultdict
-from planning.timeline import TimelineEngine, TimeWindow, parse_replan_semantics
 
 
-logger = logging.getLogger(__name__)
 
 
 def released_source_for_forbidden_check(map_data, agv_id, path):
@@ -57,90 +54,38 @@ class ConflictList(list):
     def __init__(self, conflicts=(), earliest_conflict=None):
         super().__init__(conflicts)
         self.earliest_conflict = earliest_conflict
+from planner_core.timeline_engine import TimeWindow, parse_replan_semantics
 
-
-def conflict_time(c: ConflictDetail) -> float:
-    if c.type == ConflictType.FORBIDDEN_ZONE:
-        return float("-inf")
-    try:
-        t = float(c.time_info.get("conflict_start", 0.0))
-    except Exception:
-        t = 0.0
-    return t if np.isfinite(t) else 0.0
-
-
-class ConflictDetector:
-    """Detect occupancy conflicts. Suppress only an exact, already resolved window."""
-    classify_start_as_crossing = False
-
-    def __init__(self, map_data: Dict, occupy_ahead=None, timeline_engine: Optional[TimelineEngine] = None, enable_pair_gate: bool = True):
-        self.map_data = map_data
-        self.rows = map_data.get('rows', 20)
-        self.cols = map_data.get('cols', 10)
-        self.total_positions = self.rows * self.cols
-        self.timeline_engine = timeline_engine or self.timeline_type(map_data, occupy_ahead=occupy_ahead)
-        self.occupy_ahead = self.timeline_engine.occupy_ahead
-        self.resources = self.timeline_engine.resources
-
-        self.reachable = map_data['reachable'] if 'reachable' in map_data else np.ones((self.total_positions, self.total_positions), dtype=int)
-        self.distance = map_data['distance'] if 'distance' in map_data else np.ones((self.total_positions, self.total_positions))
-        self.region_ids = map_data.get('region_ids', np.full((self.rows, self.cols), 0))
-
-        # 区域矩阵（20x10，0=非区域，1/2/...=区域ID）
-        self.control_region_matrix = np.asarray(
-            map_data.get('control_region_ids', np.zeros((self.rows, self.cols), dtype=int)),
-            dtype=int
-        )
-        self.forbidden_zone_matrix = np.asarray(
-            map_data.get('forbidden_zone_ids', np.zeros((self.rows, self.cols), dtype=int)),
-            dtype=int
-        )
-
-        self.node_enabled = map_data['node_enabled'] if 'node_enabled' in map_data else np.ones((self.rows, self.cols), dtype=bool)
-        self.edge_enabled = map_data['edge_enabled'] if 'edge_enabled' in map_data else np.ones((self.total_positions, self.total_positions), dtype=bool)
-        self.disabled_edges = map_data.get('disabled_edges', [])
-
-        # 统一映射索引
-        self.control_region_id_list = []
-        self.forbidden_zone_id_list = []
-
-        self._control_region_to_nodes = {}
-        self._node_to_control_region = {}
-
-        self._forbidden_zone_to_nodes = {}
-        self._node_to_forbidden_zone = {}
-
-        self.forbidden_nodes = set()
-
-        self._build_region_zone_maps()
-        self._detected_conflicts = set()
-        self._suppressed_conflicts = []
-
-        # pair gate 保留为本轮/跨迭代防重复处理兜底。
-        # 动态占用负责减少由原路径未来预占用造成的虚假冲突；
-        # gate 只避免同一 AGV 对同一 occurrence 冲突被反复处理。
-        self.enable_pair_gate = bool(enable_pair_gate)
-        self._pair_detect_gate: Dict[Tuple[int, int], float] = {}
-        self._handled_conflicts_by_bucket: Dict[Tuple, set] = defaultdict(set)
-
-        # Conflict detection cache. TimelineEngine replaces the AGVTimeline
-        # object whenever an AGV is updated, so object identity is a cheap and
-        # exact dirty marker for the current planning process.
-        self._conflict_cache: List[ConflictDetail] = []
-        self._conflict_cache_initialized = False
-        self._cached_timeline_signatures: Dict[int, Tuple] = {}
-        self._cached_detection_context: Optional[Tuple] = None
-        self._conflict_cache_by_key: Dict[Tuple, ConflictDetail] = {}
-        self._conflict_keys_by_agv: Dict[int, set] = defaultdict(set)
-        self._earliest_conflict: Optional[ConflictDetail] = None
-        self._earliest_conflict_key: Optional[Tuple] = None
-        self._validated_path_cache: Dict[Tuple[int, Tuple[int, ...], bool], bool] = {}
-        self._region_windows_by_agv: Dict[int, Tuple[int, Dict[int, List[TimeWindow]]]] = {}
-        self._region_chronological_windows: Dict[int, List[TimeWindow]] = {}
-        self._classification_cache: Dict[Tuple, Tuple[ConflictType, int, str]] = {}
+class BaseConflictDetector:
+    """
+    冲突检测模块（pair gate版本，不兼容旧AGV gate）
+    关键点：
+    1) 支持不重建时间线（依赖 TimelineEngine 当前状态）
+    2) 检测门槛改为“AGV对级 pair gate”
+    3) gate 在“冲突生成前”参与判定（不是事后过滤）
+    """
 
     def get_suppressed_conflicts(self) -> List[Dict]:
         return list(self._suppressed_conflicts)
+
+    @staticmethod
+    def _family_from_conflict_type(ctype: ConflictType) -> str:
+        if ctype == ConflictType.REGION:
+            return "region"
+        if ctype in (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING, ConflictType.NODE_SAME_DIRECTION):
+            return "node"
+        if ctype == ConflictType.EDGE_OCCUPY:
+            return "edge"
+        return "other"
+
+    # =========================
+    # pair gate 相关接口
+    # =========================
+    @staticmethod
+    def _pair_key(a: int, b: int) -> Tuple[int, int]:
+        a = int(a)
+        b = int(b)
+        return (a, b) if a < b else (b, a)
 
     @staticmethod
     def _strict_gate_number(value):
@@ -199,53 +144,268 @@ class ConflictDetector:
         handled = self._handled_conflicts_by_bucket.get(bucket)
         return bool(handled) and self._strict_gate_key(conflict) in handled
 
-    def earliest_remaining(self):
-        """A prior action can suppress repeated strategy selection, never final verification."""
-        return min(self._conflict_cache, key=self._conflict_sort_key, default=None)
+    def _location_key_from_conflict(self, c: ConflictDetail) -> str:
+        """
+        从冲突对象提取稳定位置键，用于细粒度gate。
+        优先用time_info里的结构化字段，缺失时回退location文本。
+        """
+        ti = c.time_info if isinstance(c.time_info, dict) else {}
+        if c.type in (ConflictType.NODE_OPPOSITE, ConflictType.NODE_CROSSING, ConflictType.NODE_SAME_DIRECTION):
+            n = ti.get("node_index", None)
+            if n is not None:
+                a1 = ti.get("agv1_id", None)
+                a2 = ti.get("agv2_id", None)
+                if a1 is not None and a2 is not None:
+                    parts = sorted([
+                        (int(a1), ti.get("agv1_path_index"), ti.get("agv1_occurrence")),
+                        (int(a2), ti.get("agv2_path_index"), ti.get("agv2_occurrence")),
+                    ], key=lambda x: x[0])
+                    return (
+                        f"node:{int(n)}|"
+                        f"a{parts[0][0]}:idx{parts[0][1]}:occ{parts[0][2]}|"
+                        f"a{parts[1][0]}:idx{parts[1][1]}:occ{parts[1][2]}"
+                    )
+                return f"node:{int(n)}"
+            return f"node_loc:{c.location}"
+        if c.type == ConflictType.REGION:
+            rid = ti.get("region_id", None)
+            if rid is not None:
+                return f"region:{int(rid)}"
+            return f"region_loc:{c.location}"
+        if c.type == ConflictType.EDGE_OCCUPY:
+            # 同向时 edge_id 形如 "u-v"
+            # 对向时 edge_id 形如 "u-v vs v-u"
+            edge_id = str(ti.get("edge_id", "") or "").replace(" ", "")
+            if "vs" in edge_id:
+                parts = edge_id.split("vs")
+                if len(parts) == 2 and "-" in parts[0] and "-" in parts[1]:
+                    try:
+                        u1, v1 = map(int, parts[0].split("-"))
+                        u2, v2 = map(int, parts[1].split("-"))
+                        und = tuple(sorted((u1, v1, u2, v2)))
+                        return f"edge_op:{und[0]}-{und[1]}-{und[2]}-{und[3]}"
+                    except Exception:
+                        return f"edge_loc:{c.location}"
+                return f"edge_loc:{c.location}"
+            else:
+                if "-" in edge_id:
+                    try:
+                        u, v = map(int, edge_id.split("-"))
+                        return f"edge:{u}-{v}"
+                    except Exception:
+                        return f"edge_loc:{c.location}"
+                return f"edge_loc:{c.location}"
+        return f"loc:{c.location}"
+
+
+    def _node_occ_location_key(self, node_index: int, w1: TimeWindow, w2: TimeWindow) -> str:
+        if not self.enable_pair_gate and not getattr(
+                self.timeline_engine, "rms_replan_start_indices", None):
+            return ""
+        parts = sorted([
+            (int(w1.agv_id), w1.path_index, w1.occurrence),
+            (int(w2.agv_id), w2.path_index, w2.occurrence),
+        ], key=lambda x: x[0])
+        return (
+            f"node:{int(node_index)}|"
+            f"a{parts[0][0]}:idx{parts[0][1]}:occ{parts[0][2]}|"
+            f"a{parts[1][0]}:idx{parts[1][1]}:occ{parts[1][2]}"
+        )
+
+    def _edge_occ_location_key(self, edge_key: str, w1: TimeWindow, w2: TimeWindow) -> str:
+        if not self.enable_pair_gate and not getattr(
+                self.timeline_engine, "rms_replan_start_indices", None):
+            return ""
+        parts = sorted([
+            (int(w1.agv_id), w1.path_index, w1.occurrence),
+            (int(w2.agv_id), w2.path_index, w2.occurrence),
+        ], key=lambda x: x[0])
+        return (
+            f"{edge_key}|"
+            f"a{parts[0][0]}:idx{parts[0][1]}:occ{parts[0][2]}|"
+            f"a{parts[1][0]}:idx{parts[1][1]}:occ{parts[1][2]}"
+        )
 
     def get_pair_detect_gates(self) -> Dict[Tuple[int, int], float]:
-        """Snapshot of manual diagnostic settings, separate from occurrence checks."""
-        return self._pair_detect_gate.copy()
-
-    def set_pair_detect_gate(self, agv_id_1: int, agv_id_2: int, gate_time: float):
-        if self.enable_pair_gate:
-            pair = tuple(sorted((int(agv_id_1), int(agv_id_2))))
-            self._pair_detect_gate[pair] = max(self._pair_detect_gate.get(pair, 0.), float(gate_time))
+        """获取当前pair gate快照"""
+        return dict(self._pair_detect_gate)
 
     def reset_pair_detect_gates(self):
+        """重置所有pair gate（调试/全局重启时可用）"""
         self._pair_detect_gate.clear()
         self._handled_conflicts_by_bucket.clear()
 
-    def _overlap(self, w1: TimeWindow, w2: TimeWindow) -> Tuple[bool, float, float]:
+    def set_pair_detect_gate(self, agv_id_1: int, agv_id_2: int, gate_time: float):
+        """手动设置某AGV对检测门槛（单调不减）"""
+        if not self.enable_pair_gate:
+            return
+        k = self._pair_key(agv_id_1, agv_id_2)
+        gt = float(gate_time)
+        self._pair_detect_gate[k] = max(float(self._pair_detect_gate.get(k, 0.0)), gt)
+
+    def _pair_overlap_after_gate(
+            self,
+            w1: TimeWindow,
+            w2: TimeWindow,
+            family: str = "other",
+            location_key: str = ""
+    ) -> Tuple[bool, float, float]:
+        """
+        判断两个窗口在pair+family+location gate之后是否仍有有效重叠
+        返回: (valid, overlap_start_clamped, overlap_end)
+        """
         if not self._windows_overlap(w1, w2):
             return False, 0.0, 0.0
+        # Complete conflict instances are filtered after detection. Pair-wide
+        # time clamping would also suppress different conflicts at this place.
         return True, max(w1.start, w2.start), min(w1.end, w2.end)
 
+        overlap_start = max(w1.start, w2.start)
+        overlap_end = min(w1.end, w2.end)
+
+        k_pair = self._pair_key(w1.agv_id, w2.agv_id)
+        k = (k_pair[0], k_pair[1], str(family), str(location_key))
+        gate_t = float(self._pair_detect_gate.get(k, 0.0))
+
+        if overlap_end <= gate_t:
+            return False, 0.0, 0.0
+
+        overlap_start_clamped = max(overlap_start, gate_t)
+        if overlap_end <= overlap_start_clamped:
+            return False, 0.0, 0.0
+
+        return True, overlap_start_clamped, overlap_end
+
     def update_pair_gate_by_replan_results(self, conflicts: List[ConflictDetail], replan_results):
-        """Remember only the conflict that produced a successful wait or reroute."""
+        """
+        根据“本轮冲突 + 重规划结果”推进pair gate（单调不减）：
+        - 仅处理双AGV冲突
+        - 仅当该对中至少一方 success 且 strategy in {wait, reroute} 才推进
+        - 候选时间规则（与“策略执行期占用语义”一致）：
+          * wait:    wait_end_time > wait_start_time > effective_time > resume_action_time > conflict_start
+          * reroute: wait_end_time > resume_action_time > effective_time > wait_start_time > conflict_start
+            （注意：reroute改为保守推进，避免过早从wait_start重新检测）
+        """
         if (not self.enable_pair_gate) or (not conflicts) or (not replan_results):
             return
 
-        # The same two robots can meet on the same station again later.
-        # Match both the source identity and the time of this occurrence.
-        def key(cid, start):
-            return str(cid), round(float(start), 6) if start is not None else None
-
-        handled = set()
+        # 规整 replan_results 为 agv_id -> result
+        successful_conflict_ids = set()
         for result in replan_results:
-            strategy, _, success, _ = parse_replan_semantics(result)
-            if success and strategy in ('wait', 'reroute'):
-                fields = result if isinstance(result, dict) else vars(result)
-                if fields.get('source_conflict_id'):
-                    handled.add(key(fields['source_conflict_id'], fields.get('conflict_start')))
+            try:
+                strategy, _, is_success, _ = parse_replan_semantics(result)
+            except Exception:
+                continue
+            if not is_success or strategy not in ("wait", "reroute"):
+                continue
+            conflict_id = (
+                result.get("source_conflict_id", "")
+                if isinstance(result, dict)
+                else getattr(result, "source_conflict_id", "")
+            )
+            if conflict_id:
+                successful_conflict_ids.add(str(conflict_id))
 
         for conflict in conflicts:
-            if key(conflict.conflict_id, conflict.time_info.get('conflict_start', 0.)) not in handled:
+            if str(conflict.conflict_id) not in successful_conflict_ids:
                 continue
             bucket = self._strict_gate_bucket(conflict)
             self._handled_conflicts_by_bucket[bucket].add(
                 self._strict_gate_key(conflict)
             )
+        return
+
+        rr_map = {}
+        if isinstance(replan_results, dict):
+            for k, v in replan_results.items():
+                rr_map[int(k)] = v
+        elif isinstance(replan_results, list):
+            for r in replan_results:
+                if isinstance(r, dict):
+                    agv_id = r.get("agv_id", None)
+                else:
+                    agv_id = getattr(r, "agv_id", None)
+                if agv_id is None:
+                    continue
+                rr_map[int(agv_id)] = r
+        else:
+            return
+
+        def _get(obj, key, default=None):
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return getattr(obj, key, default)
+
+        def _to_float(x):
+            try:
+                v = float(x)
+                return v if np.isfinite(v) else None
+            except Exception:
+                return None
+
+        for c in conflicts:
+            # 只推进双AGV冲突的pair gate
+            if not c.agv_ids or len(c.agv_ids) < 2:
+                continue
+
+            a, b = int(c.agv_ids[0]), int(c.agv_ids[1])
+            ra = rr_map.get(a, None)
+            rb = rr_map.get(b, None)
+
+            cand_list = []
+
+            for r in (ra, rb):
+                if r is None:
+                    continue
+
+                try:
+                    strategy, status, is_success, _ = parse_replan_semantics(r)
+                except Exception:
+                    # 非法语义结果忽略
+                    continue
+
+                if (not is_success) or strategy not in ("wait", "reroute"):
+                    continue
+
+                wait_start_t = _to_float(_get(r, "wait_start_time", None))
+                wait_end_t = _to_float(_get(r, "wait_end_time", None))
+                effective_t = _to_float(_get(r, "effective_time", None))
+                resume_t = _to_float(_get(r, "resume_action_time", None))
+                conflict_start_t = _to_float(c.time_info.get("conflict_start", None)) if isinstance(c.time_info,
+                                                                                                    dict) else None
+
+                cand = None
+                if strategy == "wait":
+                    # wait：等待结束最能代表“该次冲突处理完成”
+                    for t in (wait_end_t, wait_start_t, effective_t, resume_t, conflict_start_t):
+                        if t is not None:
+                            cand = t
+                            break
+                else:  # reroute（保守）
+                    # reroute：优先动作稳定结束（wait_end/resume），避免wait_start过早放开检测
+                    for t in (wait_end_t, resume_t, effective_t, wait_start_t, conflict_start_t):
+                        if t is not None:
+                            cand = t
+                            break
+
+                if cand is not None:
+                    cand_list.append(float(cand))
+
+            if not cand_list:
+                continue
+
+            family = self._family_from_conflict_type(c.type)
+            location_key = self._location_key_from_conflict(c)
+
+            k_pair = self._pair_key(a, b)
+            k = (k_pair[0], k_pair[1], family, location_key)
+
+            self._pair_detect_gate[k] = max(
+                float(self._pair_detect_gate.get(k, 0.0)),
+                max(cand_list)
+            )
+
+
 
     def _build_region_zone_maps(self):
         """统一构建：管控区域 + 禁区 的节点映射（由20x10矩阵生成）"""
@@ -285,150 +445,6 @@ class ConflictDetector:
         self.control_region_id_list = sorted(self._control_region_to_nodes.keys())
         self.forbidden_zone_id_list = sorted(self._forbidden_zone_to_nodes.keys())
 
-    def detect_conflicts(
-        self,
-        all_paths: List[List[int]],
-        agv_speeds: List[float],
-        agv_ids: List[int],
-        node_stay_time: float = 1.0,
-        safety_interval: float = 2.0,
-        forbidden_zones: Optional[List[int]] = None,
-        control_region_ids: Optional[List[int]] = None,
-        rebuild_timeline: bool = False
-    ) -> List[ConflictDetail]:
-        """
-        主冲突检测接口（pair gate增量版）
-        - rebuild_timeline=False: 使用当前 timeline_engine 真实状态
-        """
-        if not all_paths or not agv_speeds:
-            return []
-
-        if len(all_paths) != len(agv_speeds) or len(all_paths) != len(agv_ids):
-            raise ValueError(f"AGV数量不匹配: 路径数={len(all_paths)}, 速度数={len(agv_speeds)}, AGV编号数={len(agv_ids)}")
-
-        for i, speed in enumerate(agv_speeds):
-            if speed <= 0:
-                agv_id = agv_ids[i] if i < len(agv_ids) else i
-                raise ValueError(f"AGV {agv_id} 速度必须为正数: {speed}")
-
-        if node_stay_time < 0 or safety_interval < 0:
-            raise ValueError(f"时间参数必须为非负数: node_stay_time={node_stay_time}, safety_interval={safety_interval}")
-
-        valid_paths, valid_speeds, valid_agv_ids = [], [], []
-        for agv_id, (path, speed) in zip(agv_ids, zip(all_paths, agv_speeds)):
-            if not path or len(path) < 2:
-                logger.warning(f"AGV {agv_id} 路径为空或过短，已跳过")
-                continue
-            if not self._validate_path(agv_id, path):
-                logger.warning(f"AGV {agv_id} 路径包含无效节点，已跳过")
-                continue
-            valid_paths.append(path)
-            valid_speeds.append(speed)
-            valid_agv_ids.append(agv_id)
-
-        if not valid_paths:
-            return []
-
-        if forbidden_zones is None:
-            forbidden_zones = list(self.forbidden_nodes)
-        if control_region_ids is None:
-            control_region_ids = list(self.control_region_id_list)
-
-        if isinstance(control_region_ids, np.ndarray):
-            control_region_ids = control_region_ids.tolist()
-        elif not isinstance(control_region_ids, list):
-            control_region_ids = list(control_region_ids)
-
-        agv_infos = [{'id': agv_id, 'path': path, 'speed': speed}
-                     for agv_id, path, speed in zip(valid_agv_ids, valid_paths, valid_speeds)]
-
-        if rebuild_timeline:
-            self.timeline_engine.build_initial(agv_infos=agv_infos, node_stay_time=node_stay_time)
-
-        node_occupy_windows = self.timeline_engine.get_node_occupy_windows()
-        edge_occupy_windows = self.timeline_engine.get_edge_occupy_windows()
-
-        all_agv_node_windows = {
-            info['id']: self.timeline_engine.get_agv_node_windows(info['id']) for info in agv_infos
-        }
-
-        region_occupy_merged = self._merge_region_time_windows(agv_infos, all_agv_node_windows)
-
-        if self.resources.aliases:
-            node_occupy_windows = self.resources.merge_windows(node_occupy_windows, self.resources.key)
-            edge_occupy_windows = self.resources.merge_windows(edge_occupy_windows, self.resources.edge)
-
-        current_signatures = self._timeline_signatures(agv_infos)
-        detection_context = self._detection_context(
-            agv_infos=agv_infos,
-            forbidden_zones=forbidden_zones,
-            control_region_ids=control_region_ids,
-            node_stay_time=node_stay_time,
-            safety_interval=safety_interval,
-        )
-
-        can_increment = (
-            self._conflict_cache_initialized
-            and not rebuild_timeline
-            and detection_context == self._cached_detection_context
-            and set(current_signatures) == set(self._cached_timeline_signatures)
-        )
-
-        changed_agv_ids = {
-            agv_id
-            for agv_id, signature in current_signatures.items()
-            if self._timeline_signature_changed(
-                self._cached_timeline_signatures.get(agv_id), signature
-            )
-        } if can_increment else set()
-
-        if can_increment and not changed_agv_ids:
-            unique_conflicts = list(self._conflict_cache_by_key.values())
-        elif can_increment:
-            refreshed_conflicts = self._detect_conflicts_for_agvs(
-                changed_agv_ids=changed_agv_ids,
-                agv_infos=agv_infos,
-                node_occupy_windows=node_occupy_windows,
-                edge_occupy_windows=edge_occupy_windows,
-                all_agv_node_windows=all_agv_node_windows,
-                region_occupy_windows=region_occupy_merged,
-                forbidden_zones=forbidden_zones,
-                control_region_ids=control_region_ids,
-                safety_interval=safety_interval,
-            )
-            self._refresh_conflict_cache(changed_agv_ids, refreshed_conflicts)
-            unique_conflicts = list(self._conflict_cache_by_key.values())
-        else:
-            conflicts = self._detect_all_conflicts_final(
-                agv_infos=agv_infos,
-                node_occupy_windows=node_occupy_windows,
-                edge_occupy_windows=edge_occupy_windows,
-                region_occupy_windows=region_occupy_merged,
-                forbidden_zones=forbidden_zones,
-                control_region_ids=control_region_ids,
-                safety_interval=safety_interval
-            )
-            unique_conflicts = self._remove_duplicate_conflicts(conflicts)
-            self._replace_conflict_cache(unique_conflicts)
-
-        self._conflict_cache = list(unique_conflicts)
-        self._conflict_cache_initialized = True
-        self._cached_timeline_signatures = current_signatures
-        self._cached_detection_context = detection_context
-        self._detected_conflicts.clear()
-        if self.enable_pair_gate:
-            visible_conflicts = [
-                conflict for conflict in unique_conflicts
-                if not self._strict_gate_suppresses(conflict)
-            ]
-        else:
-            visible_conflicts = unique_conflicts
-        earliest_visible = (
-            min(visible_conflicts, key=self._conflict_sort_key)
-            if visible_conflicts else None
-        )
-        return ConflictList(visible_conflicts, earliest_visible)
-
     def _timeline_signatures(self, agv_infos: List[Dict]) -> Dict[int, Tuple]:
         signatures = {}
         for info in agv_infos:
@@ -455,6 +471,10 @@ class ConflictDetector:
             node_stay_time: float,
             safety_interval: float,
     ) -> Tuple:
+        pair_gates = tuple(sorted(
+            (tuple(key) if isinstance(key, tuple) else key, float(value))
+            for key, value in self._pair_detect_gate.items()
+        ))
         rms_boundaries = tuple(sorted(
             (int(agv_id), int(index))
             for agv_id, index in (getattr(self.timeline_engine, "rms_replan_start_indices", {}) or {}).items()
@@ -466,6 +486,7 @@ class ConflictDetector:
             float(node_stay_time),
             float(safety_interval),
             bool(self.enable_pair_gate),
+            pair_gates,
             rms_boundaries,
         )
 
@@ -481,7 +502,13 @@ class ConflictDetector:
         }.get(conflict.type, 9)
         if conflict.type == ConflictType.FORBIDDEN_ZONE:
             return 0, float("-inf"), type_rank
-        return 1, round(conflict_time(conflict), 6), type_rank
+        try:
+            conflict_time = float(conflict.time_info.get("conflict_start", 0.0))
+        except Exception:
+            conflict_time = 0.0
+        if not np.isfinite(conflict_time):
+            conflict_time = 0.0
+        return 1, round(conflict_time, 6), type_rank
 
     @staticmethod
     def _conflict_dedup_key(conflict: ConflictDetail) -> Tuple:
@@ -645,43 +672,6 @@ class ConflictDetector:
             conflict for conflict in conflicts
             if changed_agv_ids.intersection(int(x) for x in conflict.agv_ids)
         ]
-
-    def _validate_path(self, agv_id: int, path: List[int]) -> bool:
-        released_source = released_source_for_forbidden_check(self.map_data, agv_id, path)
-        cache_key = (int(agv_id), tuple(int(node) for node in path), released_source)
-        cached = self._validated_path_cache.get(cache_key)
-        if cached is not None:
-            return cached
-
-        for index, node_index in enumerate(path):
-            if node_index < 0 or node_index >= self.total_positions:
-                logger.error(f"AGV {agv_id} 路径包含无效节点索引: {node_index}")
-                self._validated_path_cache[cache_key] = False
-                return False
-            row, col = self._index_to_position(node_index)
-            if not self.node_enabled[row, col] and not (index == 0 and released_source):
-                logger.error(f"AGV {agv_id} 路径包含禁用节点: {node_index}")
-                self._validated_path_cache[cache_key] = False
-                return False
-
-        tl = self.timeline_engine.timelines.get(int(agv_id))
-        stationary_ok, stationary_error = TimelineEngine._validate_stationary_wait_encoding(
-            path,
-        )
-        if not stationary_ok:
-            logger.error(f"AGV {agv_id} 静止等待路径非法: {stationary_error}")
-            self._validated_path_cache[cache_key] = False
-            return False
-
-        for i in range(len(path) - 1):
-            if int(path[i]) == int(path[i + 1]):
-                continue
-            if not self.edge_enabled[path[i], path[i + 1]]:
-                logger.error(f"AGV {agv_id} 路径包含禁用边: {path[i]}->{path[i + 1]}")
-                self._validated_path_cache[cache_key] = False
-                return False
-        self._validated_path_cache[cache_key] = True
-        return True
 
     @timed_solver_method("region_windows")
     def _merge_region_time_windows(self, agv_infos: List[Dict], all_agv_node_windows: Dict[int, Dict[int, List[TimeWindow]]]) -> Dict:
@@ -901,89 +891,6 @@ class ConflictDetector:
                 groups[-1][1].append(second_index)
         return groups
 
-    def _detect_node_conflicts_based_on_path(self, node_occupy_windows, agv_paths, safety_interval):
-        conflicts = []
-        detected_pairs = set()
-
-        owners = getattr(self.timeline_engine, 'terminal_owners', ())
-        for node_index, windows in node_occupy_windows.items():
-            if len(windows) < 2:
-                continue
-            for i, stop in enumerate(windows):
-                owner = stop.agv_id
-                if owner not in owners or stop.path_index != len(agv_paths[owner])-1:
-                    continue
-                last = max((w.end for w in windows if agv_paths[w.agv_id][-1] != node_index
-                            and w.start >= stop.end), default=None)
-                if last is not None:
-                    windows = list(windows)
-                    windows[i] = replace(stop, end=last)
-            if self.resources.aliases or windows is not node_occupy_windows[node_index]:
-                chronological = sorted(windows, key=lambda w: w.start)
-            else:
-                chronological = self.timeline_engine.get_node_chronological_windows(node_index)
-            for i, candidate_indices in self._overlap_groups(windows, chronological):
-                for j in candidate_indices:
-                    w1, w2 = windows[i], windows[j]
-                    if w1.agv_id == w2.agv_id:
-                        continue
-
-                    valid, overlap_start_eff, overlap_end_eff = self._overlap(w1, w2)
-                    if not valid:
-                        continue
-
-                    overlap = overlap_end_eff - overlap_start_eff
-                    conflict_start = overlap_start_eff
-                    agv1_path = agv_paths.get(w1.agv_id, [])
-                    agv2_path = agv_paths.get(w2.agv_id, [])
-
-                    ctype, severity, desc = self._classify_conflict_by_path(
-                        w1, w2, node_index, agv1_path, agv2_path, safety_interval
-                    )
-                    if (ctype == ConflictType.NODE_SAME_DIRECTION and w1.start != w2.start
-                            and w1.path_index and w2.path_index
-                            and agv1_path[w1.path_index - 1] == agv2_path[w2.path_index - 1]):
-                        front, rear = (w1, w2) if w1.start < w2.start else (w2, w1)
-                        at = self.timeline_engine.locate_agv_at_time(rear.agv_id, rear.start)
-                        if (at.current_position_type == "edge" and at.path_index + 1 < rear.path_index
-                                and self.timeline_engine.departure_after_station_release(
-                                    front.agv_id, front.path_index, node_index, front.end, safety_interval
-                                ) <= self.timeline_engine.timelines[rear.agv_id].arrival_times[at.path_index + 1]):
-                            continue
-
-                    agv_pair = tuple(sorted([w1.agv_id, w2.agv_id]))
-                    key = (
-                        agv_pair, node_index, ctype.value,
-                        w1.path_index, w1.occurrence, w2.path_index, w2.occurrence,
-                        round(conflict_start, 6)
-                    )
-                    if key in detected_pairs:
-                        continue
-
-                    row, col = self._index_to_position(node_index)
-                    conflicts.append(ConflictDetail(
-                        type=ctype,
-                        agv_ids=[w1.agv_id, w2.agv_id],
-                        location=f"节点{node_index}({row},{col})",
-                        severity=severity,
-                        time_info={
-                            "agv1_id": w1.agv_id, "agv1_window": [w1.start, w1.end],
-                            "agv2_id": w2.agv_id, "agv2_window": [w2.start, w2.end],
-                            "overlap_duration": overlap,
-                            "node_index": node_index,
-                            "agv1_path_index": w1.path_index,
-                            "agv1_occurrence": w1.occurrence,
-                            "agv1_arrival_time": self._arrival_time_for_window(w1),
-                            "agv2_path_index": w2.path_index,
-                            "agv2_occurrence": w2.occurrence,
-                            "agv2_arrival_time": self._arrival_time_for_window(w2),
-                            "conflict_start": conflict_start
-                        },
-                        description=desc
-                    ))
-                    detected_pairs.add(key)
-        return conflicts
-
     def _classify_conflict_by_path(self, w1, w2, conflict_node, agv1_path, agv2_path, safety_interval):
         cache_key = (
             int(w1.agv_id), self.timeline_engine.get_timeline_version(int(w1.agv_id)),
@@ -1000,161 +907,6 @@ class ConflictDetector:
         self._classification_cache[cache_key] = result
         return result
 
-    def _classify_conflict_by_path_uncached(self, w1, w2, conflict_node, agv1_path, agv2_path, safety_interval):
-        if conflict_node not in agv1_path or conflict_node not in agv2_path:
-            return ConflictType.NODE_CROSSING, 6, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}路径交叉"
-
-        def _resolve_idx(path, w):
-            # 1) path_index可信时直接使用
-            if w.path_index is not None:
-                try:
-                    i = int(w.path_index)
-                    if 0 <= i < len(path) and int(path[i]) == int(conflict_node):
-                        return i
-                except Exception:
-                    pass
-
-            # 2) path_index缺失时，用occurrence定位；不能退回path.index的第一次出现
-            if w.occurrence is not None:
-                try:
-                    target_occ = int(w.occurrence)
-                    cnt = 0
-                    for i, n in enumerate(path):
-                        if int(n) == int(conflict_node):
-                            cnt += 1
-                            if cnt == target_occ:
-                                return i
-                except Exception:
-                    pass
-
-            # 3) 只有该节点在路径中唯一出现时，才允许使用唯一索引
-            candidates = [i for i, n in enumerate(path) if int(n) == int(conflict_node)]
-            if len(candidates) == 1:
-                return candidates[0]
-            return None
-
-        idx1 = _resolve_idx(agv1_path, w1)
-        idx2 = _resolve_idx(agv2_path, w2)
-
-        if idx1 is None or idx2 is None:
-            return ConflictType.NODE_CROSSING, 7, (
-                f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}路径交叉"
-                f"（缺少可靠path_index/occurrence，未使用path.index兜底）"
-            )
-
-        owner = self.terminal.terminal_owner(self.timeline_engine, w1, w2, conflict_node, (agv1_path, agv2_path))
-        if owner is not None:
-            return ConflictType.NODE_TERMINAL_OCCUPANCY, 8, f"AGV{owner}终点占用节点{conflict_node}"
-
-        def _incident_edges(path, idx):
-            """Return directed edges incident to this exact path occurrence."""
-            edges = set()
-            if idx > 0:
-                edges.add((int(path[idx - 1]), int(path[idx])))
-            if idx < len(path) - 1:
-                edges.add((int(path[idx]), int(path[idx + 1])))
-            return edges
-
-        edges1 = _incident_edges(agv1_path, idx1)
-        edges2 = _incident_edges(agv2_path, idx2)
-
-        def _crosses_immediate_turn(path, new_idx, step):
-            """Do not join the outbound and return legs of an A->B->A maneuver."""
-            other_idx = new_idx - (2 * step)
-            return (
-                0 <= other_idx < len(path)
-                and int(path[new_idx]) == int(path[other_idx])
-            )
-
-        def _reverse_common_edge_count(path1, i1, path2, i2):
-            """Count the reverse-contiguous edges through these exact occurrences."""
-            count = 0
-
-            # path1 backwards, path2 forwards
-            a, b = i1 - 1, i2 + 1
-            while a >= 0 and b < len(path2) and int(path1[a]) == int(path2[b]):
-                if count > 0 and (
-                    _crosses_immediate_turn(path1, a, -1)
-                    or _crosses_immediate_turn(path2, b, 1)
-                ):
-                    break
-                count += 1
-                a -= 1
-                b += 1
-
-            # path1 forwards, path2 backwards
-            a, b = i1 + 1, i2 - 1
-            side_count = 0
-            while a < len(path1) and b >= 0 and int(path1[a]) == int(path2[b]):
-                if side_count > 0 and (
-                    _crosses_immediate_turn(path1, a, 1)
-                    or _crosses_immediate_turn(path2, b, -1)
-                ):
-                    break
-                side_count += 1
-                a += 1
-                b -= 1
-            return count + side_count
-
-        # A node-level head-on conflict requires a reverse-common corridor of
-        # at least two consecutive edges. A single reverse edge remains the
-        # responsibility of edge conflict detection; the node itself may be a
-        # branch crossing.
-        reverse_common_edges = _reverse_common_edge_count(agv1_path, idx1, agv2_path, idx2)
-        if reverse_common_edges >= 2:
-            # A reverse corridor can terminate at a branch node. When the
-            # reverse-contiguous part exists on only one side of this exact
-            # occurrence and both AGVs leave in different directions, this
-            # node event is an endpoint crossing rather than an interior
-            # head-on event.
-            left_count = 0
-            a, b = idx1 - 1, idx2 + 1
-            while a >= 0 and b < len(agv2_path) and int(agv1_path[a]) == int(agv2_path[b]):
-                left_count += 1
-                a -= 1
-                b += 1
-
-            right_count = 0
-            a, b = idx1 + 1, idx2 - 1
-            while a < len(agv1_path) and b >= 0 and int(agv1_path[a]) == int(agv2_path[b]):
-                right_count += 1
-                a += 1
-                b -= 1
-
-            next1 = int(agv1_path[idx1 + 1]) if idx1 + 1 < len(agv1_path) else None
-            next2 = int(agv2_path[idx2 + 1]) if idx2 + 1 < len(agv2_path) else None
-            one_sided_endpoint = (
-                (left_count >= 2 and right_count == 0)
-                or (right_count >= 2 and left_count == 0)
-            )
-            if (
-                    one_sided_endpoint
-                    and (self.classify_start_as_crossing or (idx1 > 0 and idx2 > 0))
-                    and next1 is not None
-                    and next2 is not None
-                    and next1 != next2
-            ):
-                return ConflictType.NODE_CROSSING, 7, (
-                    f"AGV{w1.agv_id}和AGV{w2.agv_id}在反向重合段端点{conflict_node}路径交叉"
-                )
-            return ConflictType.NODE_OPPOSITE, 8, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}对向行驶"
-
-        # Likewise, one shared directed edge identifies a same-direction
-        # overlap at this occurrence.  Repeated nodes remain unambiguous
-        # because idx1/idx2 were resolved from path_index/occurrence above.
-        has_same_edge = bool(edges1.intersection(edges2))
-        if (has_same_edge and idx1 > 0 and idx2 > 0
-                and agv1_path[idx1 - 1] != agv2_path[idx2 - 1]
-                and (w1.start - w2.start) * (w1.end - w2.end) < 0):
-            return ConflictType.NODE_CROSSING, 7, f"车辆进入与释放节点{conflict_node}的先后不一致"
-        if has_same_edge:
-            time_interval = min(abs(w2.start - w1.end), abs(w1.start - w2.end))
-            if 0 <= time_interval < safety_interval:
-                return ConflictType.NODE_SAME_DIRECTION, 4, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}跟随距离过近"
-            return ConflictType.NODE_SAME_DIRECTION, 5, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}同向行驶"
-
-        return ConflictType.NODE_CROSSING, 7, f"AGV{w1.agv_id}和AGV{w2.agv_id}在节点{conflict_node}路径交叉"
-
     @timed_solver_method("edge_check")
     def _detect_edge_conflicts_simple(self, edge_occupy_windows: Dict[str, List[TimeWindow]]) -> List[ConflictDetail]:
         conflicts, detected_pairs = [], set()
@@ -1170,7 +922,10 @@ class ConflictDetector:
                     if w1.agv_id == w2.agv_id:
                         continue
 
-                    valid, overlap_start_eff, overlap_end_eff = self._overlap(w1, w2)
+                    loc_key = self._edge_occ_location_key(f"edge:{u}-{v}", w1, w2)
+                    valid, overlap_start_eff, overlap_end_eff = self._pair_overlap_after_gate(
+                        w1, w2, family="edge", location_key=loc_key
+                    )
                     if not valid:
                         continue
 
@@ -1235,7 +990,10 @@ class ConflictDetector:
                     if w1.agv_id == w2.agv_id:
                         continue
 
-                    valid, overlap_start_eff, overlap_end_eff = self._overlap(w1, w2)
+                    loc_key = self._edge_occ_location_key(f"edge_op:{undirected[0]}-{undirected[1]}", w1, w2)
+                    valid, overlap_start_eff, overlap_end_eff = self._pair_overlap_after_gate(
+                        w1, w2, family="edge", location_key=loc_key
+                    )
                     if not valid:
                         continue
 
@@ -1359,7 +1117,10 @@ class ConflictDetector:
                     if w1.agv_id == w2.agv_id:
                         continue
 
-                    valid, overlap_start_eff, overlap_end_eff = self._overlap(w1, w2)
+                    loc_key = f"region:{int(region_id)}"
+                    valid, overlap_start_eff, overlap_end_eff = self._pair_overlap_after_gate(
+                        w1, w2, family="region", location_key=loc_key
+                    )
                     if not valid:
                         continue
 
@@ -1395,8 +1156,13 @@ class ConflictDetector:
         )
 
         groups = {}
+        owners = getattr(self.timeline_engine, "terminal_owners", ())
         for c in all_conflicts:
             pair = tuple(sorted(c.agv_ids))
+            if self._strict_gate_suppresses(c) and any(
+                    a in owners and agv_paths[a][-1] != agv_paths[b][-1] and agv_paths[a][-1] in agv_paths[b][:-1]
+                    for a, b in (pair, pair[::-1])):
+                continue
             groups.setdefault(pair, []).append(c)
 
         result = []
@@ -1414,12 +1180,6 @@ class ConflictDetector:
                     break
 
         return result
-
-    def _index_to_position(self, index: int) -> Tuple[int, int]:
-        if index < 0 or index >= self.total_positions:
-            logger.warning(f"节点索引越界: {index}, 最大索引: {self.total_positions - 1}")
-            return 0, 0
-        return index // self.cols, index % self.cols
 
     def export_region_index(self):
         return {
@@ -1443,13 +1203,3 @@ class ConflictDetector:
         except Exception:
             pass
         return float(w.start)
-
-    @staticmethod
-    def _remove_duplicate_conflicts(conflicts: List[ConflictDetail]) -> List[ConflictDetail]:
-        seen, unique = set(), []
-        for c in conflicts:
-            key = ConflictDetector._conflict_dedup_key(c)
-            if key not in seen:
-                seen.add(key)
-                unique.append(c)
-        return unique

@@ -1,4 +1,2 @@
-"""Keep the historical import path for the common search implementation."""
-from planning.search import AStarPlanner, NoPathError
-
-__all__ = ["AStarPlanner", "NoPathError"]
+"""Original import path for the shared implementation."""
+from planner_core.astar_module import NoPathError, AStarPlanner

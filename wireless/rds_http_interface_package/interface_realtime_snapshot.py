@@ -2,7 +2,7 @@ from __future__ import annotations
 import threading
 import time
 import traceback
-from copy import deepcopy
+from planner_core.snapshot import copy_snapshot
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 from fastapi import APIRouter, HTTPException, Request, Response
 from wireless.rds_http_interface_package.interface_logging import (
@@ -136,7 +136,7 @@ class LatestSnapshotDispatcher:
             self.invalidated_reason = None
             self.valid_until_ms = valid_until_ms
             self._pending = (
-                deepcopy(payload), float(received_at), trace, valid_until_ms
+                copy_snapshot(payload), float(received_at), trace, valid_until_ms
             )
             self._condition.notify_all()
             return replaced
@@ -328,7 +328,6 @@ def configure_snapshot_processor(processor: SnapshotProcessor) -> None:
 
 def prepare_realtime_payload(payload: Mapping[str, Any]) -> Dict[str, Any]:
     """Validate and normalize one complete nine-field realtime snapshot."""
-    validate_realtime_envelope(payload)
     return normalize_realtime_for_processing(payload)
 
 

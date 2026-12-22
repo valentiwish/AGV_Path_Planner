@@ -23,19 +23,9 @@ def shutdown():
 
 
 def resolve_active_request(data):
-    branch = wireless if "taskStatusMap" in data else optical
-
-    async def accept(*args, **kw):
-        result = await branch.active.accept_active_request(*args, **kw)
-        mode_selection.current = branch
-        receiver.snapshot_gate = branch.socket.SNAPSHOT_GATE
-        return result
-    return branch.active.validate_active_data, accept
-
-
-def _active_for(task_id):
-    return next((b.active for b in (wireless, optical)
-                 if isinstance(task_id, str) and b.active.service.owns(task_id)), wireless.active)
+    branch = mode_selection.select(data, wireless, optical)
+    receiver.snapshot_gate = branch.socket.SNAPSHOT_GATE
+    return branch.active.validate_active_data, branch.active.accept_active_request
 
 
 @app.post("/pathPlanningTask")
@@ -45,27 +35,22 @@ async def path_planning_task(request: Request) -> Dict[str, Any]:
 
 @app.post("/pathPlanning/ack", status_code=200)
 async def path_planning_ack(request: Request) -> Response:
-    try:
-        body = await request.json()
-    except ValueError:
-        body = None
-    branch = _active_for(body.get("taskId") if isinstance(body, dict) else None)
-    return await branch.path_planning_ack(request)
+    return await mode_selection.current.active.path_planning_ack(request)
 
 
 @app.get("/_integration/jobs/{task_id}")
 def job_status(task_id: str) -> Dict[str, Any]:
-    return _active_for(task_id).job_status(task_id)
+    return mode_selection.current.active.job_status(task_id)
 
 
 @app.post("/pathPlanning/robotCurrentInfo", status_code=200)
 async def robot_current_info(request: Request) -> Response:
-    return await (mode_selection.current or wireless).realtime.robot_current_info(request)
+    return await mode_selection.current.realtime.robot_current_info(request)
 
 
 @app.get("/_integration/realtime-stats")
 def realtime_stats() -> Dict[str, Any]:
-    return (mode_selection.current or wireless).realtime.realtime_stats()
+    return mode_selection.current.realtime.realtime_stats()
 
 
 @app.get("/health")

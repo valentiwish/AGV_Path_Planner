@@ -9,7 +9,8 @@ from time import perf_counter, thread_time
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from functools import wraps
 from pathlib import Path
-from queue import Queue
+from collections import deque
+from queue import Empty, Queue
 from threading import Lock
 
 
@@ -42,6 +43,29 @@ class _LogQueueHandler(QueueHandler):
         self.queue.put(record)
 
 
+class _BatchListener(QueueListener):
+    """Free queue slots in bursts while retaining per-record delivery to both sinks."""
+
+    def __init__(self, pending, *handlers):
+        super().__init__(pending, *handlers)
+        self._batch = deque()
+
+    def dequeue(self, block):
+        if self._batch:
+            return self._batch.popleft()
+        first = self.queue.get(block)
+        if first is not self._sentinel and self.queue.qsize() >= 32:
+            for _ in range(511):
+                try:
+                    record = self.queue.get_nowait()
+                except Empty:
+                    break
+                self._batch.append(record)
+                if record is self._sentinel:
+                    break
+        return first
+
+
 def algorithm_logger(default_path: Path) -> logging.Logger:
     if getattr(_logger, "_algorithm_configured", False):
         return _logger
@@ -62,7 +86,7 @@ def algorithm_logger(default_path: Path) -> logging.Logger:
         for handler in (console, file_handler):
             handler.setFormatter(formatter)
         pending = Queue(maxsize=4096)
-        listener = QueueListener(pending, console, file_handler)
+        listener = _BatchListener(pending, console, file_handler)
         listener.start()
         # Drain before stopping the listener and before logging closes its files.
         atexit.register(listener.stop)

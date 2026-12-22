@@ -18,16 +18,24 @@ def resolve_elevator_edges(edges, node_keys, diagnostics=None):
                     diagnostics.append(f"跳过电梯边 {start}->{end}，端点须各归属一个组，"
                                        f"{start}={sorted(sources)}, {end}={sorted(targets)}")
                 continue
-            edge['_from_group'], = sources
-            edge['_to_group'], = targets
+            # A virtual edge may connect floors, never grant access to another group.
+            if sources != targets:
+                if diagnostics is not None:
+                    diagnostics.append(f"跳过跨组电梯边 {start}->{end}，"
+                                       f"{start}={sorted(sources)}, {end}={sorted(targets)}")
+                continue
+            edge['_from_group'] = edge['_to_group'] = next(iter(sources))
         usable.append(edge)
     return usable
 
 
 def edge_node_keys(edge):
     group = edge['groupName']
-    return ((edge.get('_from_group', group), edge['startPoint']),
-            (edge.get('_to_group', group), edge['endPoint']))
+    source = edge.get('_from_group', group)
+    target = edge.get('_to_group', group)
+    if source is None or source != target or (group is not None and source != group):
+        raise ValueError("An edge must belong to exactly one robot group")
+    return ((source, edge['startPoint']), (source, edge['endPoint']))
 
 
 class DirectedStations:
@@ -39,7 +47,6 @@ class DirectedStations:
         self.ids = defaultdict(list)
         self.next = defaultdict(dict)
         self.lengths = defaultdict(set)
-        links = defaultdict(set)
         for index, (_, name) in enumerate(node_keys):
             self.ids[name].append(index)
         for edge in edges:
@@ -47,106 +54,35 @@ class DirectedStations:
             u, v = self.native[a], self.native[b]
             self.next[u][b[1]] = v
             self.lengths[u, v].add(edge['curveLength'])
-            if a[0] != b[0]:
-                links[a[0]].add(b[0])
-
         self.lookup = self.native.copy()
-        self.linked = {}
-        for group in links:
-            reached, pending = {group}, [group]
-            while pending:
-                new = links.get(pending.pop(), set()) - reached
-                reached.update(new)
-                pending.extend(new)
-            self.linked[group] = reached
-            for name, ids in self.ids.items():
-                visible = [i for i in ids if self.keys[i][0] in reached]
-                if len(visible) == 1:
-                    self.lookup.setdefault((group, name), visible[0])
 
     def destination(self, group, name, source, error_type):
-        # RDS prefers its reported group. Outside it only one physical destination
-        # may be inferred. Temporary prohibitions must not change that identity.
-        resolved = self.lookup.get((group, name))
-        if resolved is not None:
-            return resolved
-        candidates = self.ids.get(name, ())
-        if len(candidates) <= 1:
-            return next(iter(candidates), None)
-        seen, pending = {source}, [source]
-        while pending:
-            neighbors = set(self.next.get(pending.pop(), {}).values()) - seen
-            seen.update(neighbors)
-            pending.extend(neighbors)
-        reachable = seen.intersection(candidates)
-        if len(reachable) == 1:
-            return reachable.pop()
-        if not reachable:
-            raise error_type(f'目标站点 {name} 在多个地图组存在，从当前起点无可达路径')
-        raise error_type(f'目标站点 {name} 在多个可达地图组中重名，归属不明确')
-
-    def _matching_paths(self, group, steps, start):
-        matches = []
-        candidates = [start] if start is not None else self.ids.get(steps[0]['startPoint'], ())
-        for u in candidates:
-            path = [u]
-            for step in steps:
-                a, b = step['startPoint'], step['endPoint']
-                if a != self.keys[u][1]:
-                    break
-                if a != b:
-                    u = self.next.get(u, {}).get(b)
-                    if u is None:
-                        break
-                path.append(u)
-            else:
-                origin = self.keys[path[0]][0]
-                # Incoming controller work can straddle a change of reported map.
-                if (start is not None or origin == group or origin in self.linked.get(group, ())
-                        or any(self.keys[n][0] == group for n in path)):
-                    matches.append(path)
-        return matches
+        if source is not None and self.keys[source][0] != group:
+            raise error_type(f'起点不属于机器人分组 {group}')
+        return self.native.get((group, name))
 
     def walk(self, group, steps, error_type, start=None, prefix=()):
-        """Decode continuous wire steps, keeping one occurrence per boundary or wait."""
+        """Decode only native directed steps. A wait keeps the same native node."""
         if not steps:
             return []
-        offset = 0
-        matches = []
-        if prefix:
-            joined = list(prefix) + steps
-            matches = self._matching_paths(group, joined, start)
-            if matches:
-                offset, steps = len(prefix), joined
-        if not matches:
-            matches = self._matching_paths(group, steps, start)
-        if len(matches) > 1:
-            # Reported lengths can distinguish identical names on different floors.
-            exact = [path for path in matches if all(
-                u == v or any(isclose(step['totalCurveLength'], length, rel_tol=1e-5, abs_tol=1e-6)
-                              for length in self.lengths[u, v])
-                for u, v, step in zip(path, path[1:], steps))]
-            matches = exact or matches
-            preferred = self.native.get((group, steps[0]['startPoint']))
-            for path in matches:
-                if path[0] == preferred:
-                    return path[offset:]
-        if len(matches) == 1:
-            return matches[0][offset:]
-        name = steps[0]['startPoint']
-        if matches:
-            raise error_type(f'路径首站 {name} 在多个地图组中重名，归属不明确')
-        raise error_type(f'{group}: {name}->{steps[-1]["endPoint"]} 没有连续的有向拓扑边')
+        node = self.native.get((group, steps[0]['startPoint']))
+        if node is None or (start is not None and node != start):
+            raise error_type(f"{group}: 路径首站 {steps[0]['startPoint']} 不属于当前分组或冻结边界")
+        path = [node]
+        for step in steps:
+            a, b = step['startPoint'], step['endPoint']
+            if self.keys[node] != (group, a):
+                raise error_type(f'{group}: 路径在 {a} 处不连续')
+            if a != b:
+                node = self.next.get(node, {}).get(b)
+                if node is None or self.keys[node] != (group, b):
+                    raise error_type(f'{group}: {a}->{b} 没有连续的有向拓扑边')
+            path.append(node)
+        return path
 
     def queue_walk(self, group, steps, running, error_type):
-        """An issued prefix can locate a later occurrence of a same-named station."""
-        prefix = ()
-        if steps and running and len(self.ids.get(steps[0]['startPoint'], ())) > 1:
-            head = steps[0]
-            index = next((i for i, step in enumerate(running) if step == head), len(running))
-            if index and running[index - 1]['endPoint'] == head['startPoint']:
-                prefix = running[:index]
-        return self.walk(group, steps, error_type, prefix=prefix)
+        # A controller prefix cannot change the group of the remaining queue.
+        return self.walk(group, steps, error_type)
 
     def boundary(self, group, name, running, queued, error_type):
         node = self.lookup.get((group, name))
@@ -158,7 +94,7 @@ class DirectedStations:
         return node
 
     def station_on_path(self, group, name, path):
-        return next((n for n in path if self.keys[n][1] == name), self.lookup.get((group, name)))
+        return self.native.get((group, name))
 
 
 def grouped_forbidden_paths(rules, edges, error_type):

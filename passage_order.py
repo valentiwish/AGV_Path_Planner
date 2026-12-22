@@ -3,8 +3,6 @@ from copy import deepcopy
 from math import isfinite
 from threading import RLock
 
-from planning import waits
-
 
 def release_visit(planner, result, leader, remaining):
     release = getattr(result, 'rollback_release', None)
@@ -78,18 +76,6 @@ def _can_pass_first(lead, gate, follow, hold, safety_interval, proposal=None):
         lock_start += proposal[2]
     visit = follow.path.index(node, hold + 1)
     return follow.unlock_times[visit] + safety_interval <= lock_start
-
-
-def waiting_for_unlock(engine, high, low, hold, gate):
-    """A multi-step return could be issued before its destination is released."""
-    delivery = engine.timelines[low].path
-    node = engine.timelines[high].path[gate]
-    station = engine.resources.key
-    if station(delivery[-1]) != station(node) or station(delivery[hold+1]) == station(node):
-        return False
-    context = engine.map_data['rms_context']
-    owner = context['robot_name_by_agv_id'][high]
-    return context['locked_stations'].get(engine.map_data['node_names'][node]) == owner
 
 
 def obsolete_waits(planner, iterations):
@@ -171,203 +157,6 @@ def station_deadlock(engine, ConflictDetail, ConflictType, orders=()):
                                           conflict_start=engine.timelines[low].start_time), 'STATION_DEADLOCK')
 
 
-def isolates_approach(graph, endpoint, approach, closing, parked):
-    """Would parking remove the last directed connection to the approach?"""
-    if endpoint in closing or endpoint in parked or approach in closing:
-        return False
-    # Continue through the gated nodes only if there was no open bypass.
-    # No future business leg is constructed or searched.
-    agenda, gates, seen = [endpoint], [], set(parked)
-    for through_gate in (False, True):
-        while agenda:
-            node = agenda.pop()
-            if node == approach:
-                return through_gate
-            if node in seen:
-                continue
-            seen.add(node)
-            for nxt, _ in graph.get_neighbors(node):
-                if nxt not in seen and (nxt == approach or nxt not in graph.no_transit):
-                    (gates if not through_gate and nxt in closing else agenda).append(nxt)
-        agenda = gates
-    return False
-
-
-def protect_work_exit(planner, states, boundaries, dwell):
-    """Do not shorten a terminal yield into the last open passage during work."""
-    from planning.occupancy import UNKNOWN_BUSINESS_STOP_WAIT
-
-    engine = planner.timeline_engine
-    md = engine.map_data
-    ctx = md['rms_context']
-    names = md['node_names']
-    robots = ctx['robot_name_by_agv_id']
-    roles = ctx.get('business_roles', {})
-
-    def kind(aid, tl):
-        role = roles.get(robots[aid], {})
-        if role.get('end') == names[tl.path[-1]]:
-            return role.get('role')
-
-    engine.work_exits = {}
-    work = [(tl.path[-1], tl.arrival_times[-1])
-            for aid, tl in engine.timelines.items()
-            if kind(aid, tl) == 'intermediate' and len(tl.path) > 1]
-    # A completed leg can disappear from agents before the next request.
-    # Its work station is still occupied. Test connectivity *from* that
-    # station without inventing a destination or unlocking the station.
-    parked = set()
-    for point, robot in ctx.get('parked_locks', {}).items():
-        nodes = md['node_ids_by_name'].get(point, ())
-        parked.update(nodes)
-        role = roles.get(robot, {})
-        if role.get('role') == 'intermediate' and role.get('end') == point:
-            work.extend((node, None) for node in nodes)
-    if not work:
-        return
-    for owner, state in states.items():
-        tl = engine.timelines[owner]
-        i = boundaries.get(owner, 0)
-        goal, hold = tl.path[-1], tl.path[i]
-        if (i >= len(tl.path) - 1 or kind(owner, tl) != 'final'
-                or not planner._can_actively_yield(owner)
-                # A different robot's rolling lock can clear before work is
-                # finished. Only this owner's issued entry is irreversible.
-                or ctx['locked_stations'].get(names[goal]) == robots[owner]
-                or ctx['locked_stations'].get(names[hold]) != robots[owner]
-                or planner.node_to_control_region.get(hold)
-                or (planner.station_rules and hold in planner.station_rules.no_yield)):
-            continue
-        start = tl.leave_times[i]
-        if any(planner.resources.contains(other.path[boundaries.get(aid, 0):], hold)
-               for aid, other in engine.timelines.items() if aid != owner):
-            continue
-        closing = planner.resources.expand([goal])
-        release = -float('inf')
-        for endpoint, arrival in work:
-            until = (tl.start_time if arrival is None else arrival) + UNKNOWN_BUSINESS_STOP_WAIT
-            if not isfinite(until) or until <= release:
-                continue
-            occupied = parked if arrival is not None else parked - planner.resources.expand([endpoint])
-            if isolates_approach(planner.planner, endpoint, hold, closing, occupied):
-                release = until
-        if isfinite(release):
-            engine.work_exits[owner] = i, release
-        if release > start:
-            delay = planner.generate_wait_plan(state, 'low', hold, start, release,
-                'terminal: maintain exit through a pending work stop',
-                action_occurrence=planner._occurrence_at_index(tl.path, i))
-            engine.apply_replan_results([delay], default_node_stay_time=dwell)
-
-
-def sequence_final_approaches(planner, states, boundaries, dwell):
-    """Prefer the earlier accepted job at an uncommitted merge to one final station.
-
-    Once a vehicle has taken the shared approach, do not force an overtake.
-    Never assume a later assignment will make a parked robot move.
-    """
-    engine = planner.timeline_engine
-    ctx = engine.map_data['rms_context']
-    roles = ctx.get('business_roles', {})
-    robots = ctx['robot_name_by_agv_id']
-    names = engine.map_data['node_names']
-    groups = {}
-    for aid, state in states.items():
-        tl = engine.timelines[aid]
-        role = roles.get(robots[aid], {})
-        if (len(tl.path) > 1 and role.get('role') == 'final' and role.get('since')
-                and role.get('end') == names[tl.path[-1]]
-                and role['end'] not in ctx['locked_stations']):
-            groups.setdefault((tl.path[-1], state.task_priority), []).append((role['since'], aid))
-    for arrivals in groups.values():
-        arrivals.sort()
-        for (first, leader), (second, follower) in zip(arrivals, arrivals[1:]):
-            if first == second or not planner._can_actively_yield(follower):
-                continue
-            # Don't reset an accepted queue's position when a new job joins.
-            queued = ctx.get('nav_task_queue_map', {})
-            joining = queued.get(robots[leader]) and not queued.get(robots[follower])
-            if not joining and roles[robots[leader]]['assigned'] <= roles[robots[follower]]['assigned']:
-                continue
-            high, low = engine.timelines[leader], engine.timelines[follower]
-            i, j = len(high.path)-1, len(low.path)-1
-            while i and j and high.path[i-1] == low.path[j-1]:
-                i -= 1
-                j -= 1
-            if i <= boundaries.get(leader, 0) or j <= boundaries.get(follower, 0):
-                continue
-            # Enforce order before entry, without booking an entire future job.
-            if low.arrival_times[-1] >= high.arrival_times[-1]:
-                continue
-            protected = planner.resources.expand(
-                n for k, tl in engine.timelines.items() if k != follower for n in tl.path)
-            hold = next((h for h in range(j-1, boundaries.get(follower, 0)-1, -1)
-                         if low.path[h] not in protected and not planner.node_to_control_region.get(low.path[h])
-                         and (not planner.station_rules or low.path[h] not in planner.station_rules.no_yield)), None)
-            if hold is None:
-                continue
-            if blocked_chain([*locked_steps(engine), *pending_orders(planner, low.start_time)],
-                             follower, hold, leader, i):
-                continue
-            release = high.unlock_times[i] + planner.safety_interval
-            depart = low.leave_times[hold]
-            if release <= depart or not isfinite(release):
-                continue
-            delay = planner.generate_wait_plan(states[follower], 'low', low.path[hold], depart, release,
-                'terminal: earlier accepted assignment clears the merge first',
-                action_occurrence=planner._occurrence_at_index(low.path, hold))
-            engine.apply_replan_results([delay], default_node_stay_time=dwell)
-            remember(engine, leader, follower, hold, i)
-
-
-def turnout_approaches(planner, states, cycle):
-    """Make room for a cycle member when the siding is booked by its follower.
-
-    The follower's own next hop is physically held by the yielding car. It
-    cannot take the reserved siding until that car has left the junction.
-    Both participants must have an adjustable approach at their current hold.
-    """
-    engine = planner.timeline_engine
-    ctx = engine.map_data['rms_context']
-    names = engine.map_data['node_names']
-    for follower, i, owner, j in locked_steps(engine):
-        if (owner not in cycle or follower in cycle or follower not in states
-                or owner not in states or i or j or not planner._can_actively_yield(follower)
-                or not planner._can_actively_yield(owner)):
-            continue
-        wait = engine.timelines[follower]
-        if len(wait.path) < 3:
-            continue
-        start, junction, side = wait.path[:3]
-        if (ctx['locked_stations'].get(names[start]) != ctx['robot_name_by_agv_id'][follower]
-                or names[side] in ctx['locked_stations'] or side == start
-                or side in planner.forbidden_nodes or planner.node_to_control_region.get(side)
-                or not planner._edge_enabled(side, junction)
-                or not any(n == side for n, _ in planner._get_action_neighbors(junction))):
-            continue
-        other = cycle[cycle.index(owner) - 1]
-        passing = engine.timelines[other]
-        if side in passing.path or junction not in passing.path:
-            continue
-        yield follower, owner, other, junction, side
-
-
-def clear_turnout_approach(planner, states, cycle):
-    engine = planner.timeline_engine
-    for follower, owner, other, junction, side in turnout_approaches(planner, states, cycle):
-        wait, passing = engine.timelines[follower], engine.timelines[other]
-        start = wait.path[0]
-        speed = engine.timelines[owner].speed
-        travel = engine.move_time(junction, side, speed) + engine.move_time(side, junction, speed)
-        clear = passing.unlock_times[passing.path.index(junction)] + travel + planner.safety_interval
-        if not isfinite(clear) or clear <= wait.leave_times[0] + 1e-6:
-            continue
-        return planner.generate_wait_plan(
-            states[follower], 'low', start, wait.leave_times[0], clear,
-            'station deadlock: hold the blocked approach until the siding clears',
-            action_occurrence=planner._occurrence_at_index(wait.path, 0))
-
-
 def blocked_chain(edges, first, hold, other, gate):
     """Can 'other' release gate without 'first' leaving hold? Track visits, not just IDs."""
     by_robot = {}
@@ -428,49 +217,6 @@ def same_direction(conflict):
             (conflict.type.name == 'EDGE_OCCUPY' and conflict.time_info.get('same_direction', True)))
 
 
-def _waiting_merge(planner, conflict, a, b):
-    """Keep an older queue at a merge from being repeatedly overtaken.
-
-    Only compare different approaches before either has entered the lane.
-    Fixed steps, safety orders and the physical leader retain priority.
-    """
-    engine = planner.timeline_engine
-    if not planner.stops or not same_direction(conflict):
-        return None
-    i = planner._extract_conflict_path_index(conflict, a)
-    j = planner._extract_conflict_path_index(conflict, b)
-    left, right = engine.timelines[a].path, engine.timelines[b].path
-    if (i is None or j is None or i >= len(left) or j >= len(right)
-            or left[i] != right[j] or left[-1] == right[-1]):
-        return None
-    while i and j and left[i-1] == right[j-1]:
-        i, j = i-1, j-1
-    bounds = engine.rms_replan_start_indices
-    if (i <= bounds.get(a, 0) or j <= bounds.get(b, 0) or
-            i == len(left)-1 or j == len(right)-1 or min(i, j) != 1):
-        return None
-    name = engine.map_data['node_names'][left[i]]
-    context = engine.map_data['rms_context']
-    owner = context['locked_stations'].get(name)
-    if owner and context['agv_id_by_robot_name'].get(owner) in (a, b):
-        return None
-    from planning.alternatives import LONG_WAIT
-    ready = []
-    for aid, k in ((a, i), (b, j)):
-        if k == 1 and (observed := waits.ongoing(planner.stops, engine, aid)):
-            stop, now = observed
-            # The horizon is the remaining *accepted* queue, not each
-            # speculative extension made in the current solver iteration.
-            profile = engine.rms_execution_profiles.get(aid, {})
-            remaining = profile.get('waits', {}).get(0, 0.) - profile.get('fixed_waits', {}).get(0, 0.)
-            queued = min(max(0., remaining), max(0., (stop.forecast or now) - now))
-            if now > stop.first and now - stop.first + queued >= LONG_WAIT:
-                ready.append((stop.first, aid))
-    if not ready or (len(ready) == 2 and ready[0][0] == ready[1][0]):
-        return None
-    return min(ready)[1]
-
-
 def passage_leader(planner, conflict, states):
     a, b = conflict.agv_ids
     if states[a].task_priority != states[b].task_priority:
@@ -510,15 +256,12 @@ def passage_leader(planner, conflict, states):
                 continue
         if gate is not None and precedes(planner, first, other, hold, gate, at):
             choices.append(first)
-    if choices:
-        return choices[0] if len(choices) == 1 else None
-    return _waiting_merge(planner, conflict, a, b)
+    return choices[0] if len(choices) == 1 else None
 
 
 class PassageSession:
     def __init__(self):
         self.active = {}
-        self.stops = {}
         self.retreats = {}
         self._lock = RLock()
 
@@ -526,12 +269,11 @@ class PassageSession:
         with self._lock:
             plan = PassagePlan()
             plan.active = deepcopy(self.active)
-            plan.stops = self.stops.copy()
             plan.retreats = self.retreats.copy()
             plan.locks = context.get('locked_stations', {})
             return plan
 
-    def accept(self, engine, wire, task_id):
+    def accept(self, engine, wire):
         if not wire or engine is None:
             return
         context = engine.map_data['rms_context']
@@ -539,7 +281,6 @@ class PassageSession:
         robots = context['robot_name_by_agv_id']
         queues = {r['robotName']: r['pathPlanning'] for r in wire}
         with self._lock:
-            waits.commit(self.stops, engine, queues, task_id)
             for key in list(self.active):
                 a, b, h, g = key
                 if b in queues or (a in queues and not any(x['endPoint'] == g for x in queues[a])
@@ -577,7 +318,6 @@ class PassageSession:
     def observe(self, data, now, map_data):
         goals = {r['robotName']: r['endPoint'] for r in data['agents']}
         with self._lock:
-            self.stops = waits.observed_stops(self.stops, data, now, map_data['rms_context'])
             for key, rec in list(self.active.items()):
                 a, b, h, g = key
                 if any(n in goals and goals[n] != goal for n, goal in zip((a, b), rec['goals'])):
@@ -658,55 +398,24 @@ class PassagePlan:
                 continue
             yield low, i, high, j
 
-    def prepare(self, planner, states, infos, boundaries, dwell, terminal, renewal):
+    def prepare(self, planner, states, infos, boundaries, dwell, terminal):
         engine = planner.timeline_engine
         engine.orders, engine.maneuvers = {}, []
         locks = list(locked_steps(engine))
-        names = engine.map_data['node_names']
-        robots = engine.map_data['rms_context']['robot_name_by_agv_id']
         for low, i, high, j in self.applicable(engine, states, boundaries):
             lead, follow = engine.timelines[high], engine.timelines[low]
-            leg = self.executing(robots[low], engine.rms_execution_profiles.get(low), names)
+            robot = engine.map_data['rms_context']['robot_name_by_agv_id'][low]
+            leg = self.executing(robot, engine.rms_execution_profiles.get(low), engine.map_data['node_names'])
             if _can_pass_first(lead, j, follow, i, planner.safety_interval) and not (i and leg and leg[-1] == follow.path[i]):
                 continue
-            # A physical lock already enforces the lead's first visit. If a
-            # blocked exit goes through the waiting position, retry with a
-            # movable hold while preserving the lock and all issued work.
-            ctx = engine.map_data['rms_context']
-            if (ctx.get('reuse_routes') and not i and not j and not leg
-                    and self.locks.get(names[lead.path[0]]) == robots[high]
-                    and planner._can_actively_yield(low)
-                    and any(owner == high and other != low and not start
-                            and follow.path[0] in engine.timelines[other].path[2:]
-                            for other, start, owner, _ in locks)):
-                continue
-            clear = lead.unlock_times[j]
-            # RMS already withholds a step into a locked station. A longer
-            # return from a turnout can start before the terminal is unlocked.
-            # Keep a renewal window for confirmation, trimmed on real release.
-            physical = waiting_for_unlock(engine, high, low, i, j)
-            if physical:
-                clear = max(clear, follow.start_time + renewal)
-            until = clear + planner.safety_interval
+            until = lead.unlock_times[j] + planner.safety_interval
             start = follow.leave_times[i]
-            if ctx.get('reuse_routes') and start < until and not (physical or leg):
-                # A retained queue can already yield en route. Protect the
-                # accepted visit without duplicating that hold at the origin.
-                point = lead.path[j]
-                visit = follow.path.index(point, i + 1)
-                first = min((w.start for w in follow.node_windows.get(point, ())
-                             if w.path_index == visit), default=None)
-                if first is not None and first >= until:
-                    remember(engine, high, low, i, j)
-                    continue
             if until > start and not blocked_chain([*pending_orders(planner, start), *locks], low, i, high, j):
                 wait = planner.generate_wait_plan(states[low], 'low', follow.path[i], start, until,
                     'continue an accepted yield', action_occurrence=planner._occurrence_at_index(follow.path, i))
                 engine.apply_replan_results([wait], default_node_stay_time=dwell)
                 remember(engine, high, low, i, j)
         terminal(planner, states, infos, boundaries, dwell)
-        sequence_final_approaches(planner, states, boundaries, dwell)
-        protect_work_exit(planner, states, boundaries, dwell)
 
     def executing(self, robot, profile, names):
         if not profile or robot not in self.retreats:
@@ -761,18 +470,13 @@ def direct_rollback_start(planner, state, action, leg, turnout, leader, release)
     engine = planner.timeline_engine
     aid = state.agv_id
     start = action + 1 - len(leg)
-    # Any still-unissued approach can turn directly into a free refuge.
-    # A committed move, an intervening hold or a protected exit must survive.
-    if start < engine.rms_replan_start_indices.get(aid, 0) or release is None:
+    # Use the controller's last committed position for this maneuver.
+    if start != engine.rms_replan_start_indices.get(aid, 0) or release is None:
         return None
     if state.path[start:action + 1] != leg[::-1]:
         return None
     route = engine.timelines[aid]
-    if (any(i in (route.strategy_edge_indices or ()) for i in range(start, action))
-            or any(route.leave_times[i] > route.arrival_times[i] + 1e-6
-                   for i in range(start+1, action+1))
-            or any((a == aid and gate > start) or (b == aid and hold > start)
-                   for a, b, hold, gate in live(engine))):
+    if any(i in (route.strategy_edge_indices or ()) for i in range(start, action)):
         return None
     departure = route.leave_times[start]
     arrival = departure + engine.move_time(leg[-1], turnout, state.speed)
@@ -824,7 +528,7 @@ def bypass_visit(planner, s, priority, action_idx, NoPathError):
     return None
 
 
-def bypass_to_goal(planner, s, priority, action_idx, NoPathError, *, break_cycle=False):
+def bypass_to_goal(planner, s, priority, action_idx, NoPathError):
     # Keep all issued moves. Replan the remaining task, including its waypoints.
     engine = planner.timeline_engine
     boundary = engine.rms_replan_start_indices.get(s.agv_id, 0)
@@ -834,24 +538,6 @@ def bypass_to_goal(planner, s, priority, action_idx, NoPathError, *, break_cycle
     start = s.path[boundary]
     robot = engine.map_data['rms_context']['robot_name_by_agv_id'][s.agv_id]
     excluded = _other_station_locks(engine, robot)
-    # When a complete lock cycle prevents all motion, only the first
-    # dispatch has to be free now. A distant transit lock can be reached
-    # after its holder has left. Keep parked and destination locks hard.
-    transient = {}
-    if break_cycle:
-        names = engine.map_data['node_names']
-        context = engine.map_data['rms_context']
-        for aid, route in engine.timelines.items():
-            if aid == s.agv_id:
-                continue
-            if planner.resources.key(route.path[-1]) != planner.resources.key(start):
-                excluded.update(planner.resources.expand([route.path[-1]]))
-            for i, n in enumerate(route.path[:-1]):
-                if (n in excluded and n != route.path[-1]
-                        and context['locked_stations'].get(names[n]) == context['robot_name_by_agv_id'][aid]
-                        and names[n] not in context.get('parked_locks', {})):
-                    transient.setdefault(n, route.unlock_times[i])
-        excluded.difference_update(transient)
     if action_idx > boundary:
         excluded.update(planner.resources.expand([s.path[action_idx]]))
     if start in excluded or spec['goal'] in excluded or excluded.intersection(spec.get('waypoints') or []):
@@ -860,22 +546,7 @@ def bypass_to_goal(planner, s, priority, action_idx, NoPathError, *, break_cycle
     for node in excluded:
         search_map['node_enabled'].flat[node] = 0
     try:
-        while True:
-            part, _, _ = type(planner.planner)(search_map).find_path_for_task(dict(spec, start=start))
-            encounters = transient.keys() & set(part)
-            if not encounters:
-                break
-            trial = engine._build_single_timeline(s.agv_id, s.path[:boundary] + part, s.speed,
-                                                   0., start_time=engine.timelines[s.agv_id].start_time)
-            early = {n for n in encounters if part.index(n) <= engine.occupy_ahead
-                     or transient[n] + planner.safety_interval > min(w.start for w in trial.node_windows[n])}
-            if not early:
-                break
-            if early & excluded:
-                return None
-            excluded.update(early)
-            for n in early:
-                search_map['node_enabled'].flat[n] = 0
+        part, _, _ = type(planner.planner)(search_map).find_path_for_task(dict(spec, start=start))
     except NoPathError:
         return None
     if not part or part == s.path[boundary:] or excluded.intersection(part):
@@ -888,54 +559,9 @@ def bypass_to_goal(planner, s, priority, action_idx, NoPathError, *, break_cycle
     )
 
 
-def issued_clearance(engine, participants):
-    """Release estimates only for one-way visits before an issued boundary."""
-    md = engine.map_data
-    ctx = md['rms_context']
-    names = md['node_names']
-    released = {}
-    for aid, route in engine.timelines.items():
-        end = engine.rms_replan_start_indices.get(aid, 0)
-        if not end or aid in participants:
-            continue
-        robot = ctx['robot_name_by_agv_id'][aid]
-        for i, node in enumerate(route.path[:end]):
-            name = names[node]
-            if (ctx['locked_stations'].get(name) == robot
-                    and name not in ctx.get('parked_locks', {})
-                    and not engine.resources.contains(route.path[i+1:], node)
-                    and isfinite(route.unlock_times[i])):
-                released.update(dict.fromkeys(engine.resources.expand([node]), route.unlock_times[i]))
-    return released
-
-
-def _clear_first_leg(planner, states, owner, passer, boundary, hold, dwell):
-    """Time an exit and the arriving vehicle's turnout before timing its return."""
-    engine = planner.timeline_engine
-    if passer not in states or not planner._can_actively_yield(passer):
-        return
-    owned, through = engine.timelines[owner], engine.timelines[passer]
-    start = engine.rms_replan_start_indices.get(passer, 0)
-    if planner.resources.key(through.path[start]) != planner.resources.key(owned.path[-1]):
-        return
-    # A vehicle leaving its station can only enter the approach after the
-    # incoming vehicle clears it towards the turnout. Both use the same clock.
-    approach = planner.resources.path(through.path[start+1:])
-    release = max((owned.unlock_times[i] for i in range(boundary, hold)
-                   if planner.resources.key(owned.path[i]) in approach), default=None)
-    if release is None or not isfinite(release):
-        return
-    depart = through.leave_times[start]
-    if depart < release + planner.safety_interval:
-        point = through.path[start]
-        wait = planner.generate_wait_plan(states[passer], 'high', point, depart,
-            release + planner.safety_interval, 'terminal: allow incoming vehicle to clear the approach',
-            action_occurrence=planner._occurrence_at_index(through.path, start))
-        engine.apply_replan_results([wait], default_node_stay_time=dwell)
-
-
 def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, AStarPlanner, NoPathError, _sole_exit):
     """Allow through traffic before an unavoidable destination becomes occupied."""
+    import math
     from heapq import heappop, heappush
     from itertools import permutations
 
@@ -948,11 +574,20 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
     engine.terminal_owners = {
         a for a in moving if a in states and replanner._can_actively_yield(a)
         and boundaries.get(a, 0) < len(engine.timelines[a].path) - 1
-        # Treat a through route as pending until it clears the destination.
-        # Only an explicitly intermediate endpoint has a later departure.
-        and roles.get(robots[a], {}).get('role') != 'intermediate'
+        and roles.get(robots[a], {}).get('role') == 'final'
     }
 
+    next_legs = {}
+    for aid in moving:
+        name = context['robot_name_by_agv_id'][aid]
+        nxt = context.get('business_roles', {}).get(name, {}).get('next')
+        end = engine.timelines[aid].path[-1]
+        for target in engine.map_data['node_ids_by_name'].get(nxt, ()):
+            try:
+                next_legs[aid] = replanner.planner.find_path(end, target)[0]
+                break
+            except NoPathError:
+                continue
     for owner, passer in permutations(moving, 2):
         if owner not in states:
             continue
@@ -965,14 +600,25 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
         owner_name = context.get('robot_name_by_agv_id', {}).get(owner)
         locks = context.get('locked_stations', {})
         resources = replanner.resources
-        # If the same endpoint is temporary for one task but final for
-        # another, the parking vehicle must leave the approach available.
-        # No future leg is inferred. Actual departure remains lock-driven.
-        temporary_first = ((context.get('fresh_routes') or context.get('reuse_routes'))
-                           and resources.key(route[-1]) == resources.key(goal)
-                           and roles.get(owner_name, {}).get('role') == 'final'
-                           and roles.get(robots[passer], {}).get('role') == 'intermediate')
-        if ((not temporary_first and not resources.contains(route[:-1], goal)) or start == goal
+        following = next_legs.get(passer, ())
+        # A shared final stop alone does not require giving way to a future through movement.
+        both_final = owner in engine.terminal_owners and roles.get(robots[passer], {}).get('next_is_final')
+        future_visits = following[1:-1] if both_final else following[1:]
+        future = bool(context.get('parked_locks')) and resources.contains(future_visits, goal)
+        if future:
+            # Use permanent obstacles for reachability. Short-lived locks can clear before the return.
+            model = dict(engine.map_data, node_enabled=engine.map_data['node_enabled'].copy())
+            closed = resources.expand([goal])
+            for point in context.get('parked_locks', {}):
+                closed.update(engine.map_data['node_ids_by_name'].get(point, ()))
+            for node in closed:
+                model['node_enabled'].flat[node] = 0
+            try:
+                AStarPlanner(model).find_path(following[0], following[-1])
+                future = False
+            except NoPathError:
+                pass
+        if (not (future or resources.contains(route[:-1], goal)) or start == goal
                 or not replanner._can_actively_yield(owner)
                 or context.get('business_roles', {}).get(owner_name, {}).get('role') == 'intermediate'
                 or (owner_name and locks.get(names[goal]) == owner_name)):
@@ -991,17 +637,17 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
             if any(a.start < b.end and b.start < a.end for a in incoming for b in outgoing):
                 clear = max(b.end for b in outgoing)
                 departure = owned.leave_times[boundary]
-                if isfinite(clear) and departure < clear + replanner.safety_interval:
+                if math.isfinite(clear) and departure < clear + replanner.safety_interval:
                     wait = replanner.generate_wait_plan(states[owner], 'low', start, departure,
                         clear + replanner.safety_interval, 'terminal: defer reservation until sole exit clears',
                         action_occurrence=replanner._occurrence_at_index(owned.path, boundary))
                     engine.apply_replan_results([wait], default_node_stay_time=node_stay_time)
                     states[owner].path = list(engine.timelines[owner].path)
                     continue
-        reciprocal = not temporary_first and resources.contains(owned.path[boundary:], route[-1])
+        reciprocal = resources.contains(owned.path[boundary:], route[-1])
         if passer in states and states[owner].task_priority != states[passer].task_priority:
             continue
-        clear = max(
+        clear = through.unlock_times[-1] if future else max(
             through.unlock_times[i] for i,n in enumerate(through.path) if resources.key(n) == resources.key(goal))
         if (min(w.start for w in owned.node_windows[goal] if w.path_index == len(owned.path)-1) >= clear + replanner.safety_interval
                 and not (reciprocal and any(a.start < b.end and b.start < a.end
@@ -1028,7 +674,7 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
         for node in excluded:
             md['node_enabled'].flat[node] = 0
         bypass = None
-        if not temporary_first and passer in states and replanner._can_actively_yield(passer):
+        if not future and passer in states and replanner._can_actively_yield(passer):
             try:
                 bypass, _, _ = AStarPlanner(md).find_path_for_task(dict(replanner.task_specs[passer], start=route[0]))
                 if temporary and locked.intersection(bypass[:engine.occupy_ahead+1]):
@@ -1063,72 +709,50 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
         if reciprocal:
             continue
         shared = resources.expand(n for aid, tl in engine.timelines.items() if aid != owner for n in tl.path)
+        if future:
+            shared.update(resources.expand(following))
         # Search reversible edges up to the first available off-route station.
         # Exclude other vehicles' locks and the through vehicle's committed path.
         protected = resources.expand([*through.path[:boundaries.get(passer, 0) + 1], goal])
-        # Keep the ordinary unoccupied route first. A pair blocking
-        # each other's exit can also wait for an issued third car to
-        # clear a transit station. The dispatcher still owns every lock.
-        releasing = {}
-        if (not boundary and not boundaries.get(passer, 0)
-                and locks.get(names[start]) == owner_name
-                and locks.get(names[goal]) == robots[passer]
-                and resources.key(route[0]) == resources.key(goal)
-                and resources.contains(route[1:], start)
-                and not replanner.node_to_control_region.get(start, 0)):
-            releasing = issued_clearance(engine, {owner, passer})
-        protected.update(_other_station_locks(engine, owner_name) - releasing.keys())
-        queue = [((0., 0.), start)]
+        protected.update(_other_station_locks(engine, owner_name))
+        queue = [(0., start)]
         parent = {start: None}
-        costs = {start: (0., 0.)}
+        costs = {start: 0.}
         while queue:
             cost, node = heappop(queue)
             if cost != costs[node]:
                 continue
-            rules = engine.map_data.get('station_rules')
-            if (node not in shared and not replanner.node_to_control_region.get(node, 0)
-                    and (not rules or node not in rules.no_yield)):
+            if node not in shared and not replanner.node_to_control_region.get(node, 0):
                 break
-            if node != start and node in replanner.planner.no_transit:
-                continue
             for nxt, length in replanner.planner.get_neighbors(node):
-                if (nxt in protected
+                if (nxt in protected or locks.get(names[nxt]) not in (None, owner_name)
                         or not replanner.planner.is_edge_enabled(nxt, node)
                         or replanner.node_to_control_region.get(nxt, 0)):
                     continue
-                total = (max(cost[0], releasing.get(nxt, 0.)), cost[1] + length)
-                if nxt not in costs or total < costs[nxt]:
+                total = cost + length
+                if total < costs.get(nxt, float('inf')):
                     costs[nxt] = total
                     parent[nxt] = node
                     heappush(queue, (total, nxt))
         else:
-            node = None
-        # Prefer an unshared waiting point. If none is reachable, a car
-        # already holding its issued boundary may stay there, provided
-        # the other visits are still adjustable and no cycle is created.
-        reversal = boundary > 0 and node is not None and node != start
+            continue
         turnout = []
-        while node is not None and node != start:
+        while node != start:
             turnout.append(node)
             node = parent[node]
         outward = list(reversed(turnout))
-        if node is None or (reversal and outward[0] == owned.path[boundary - 1]):
-            can_stay = (boundary > 0 and locks.get(names[start]) == owner_name and start not in protected
-                        and not replanner.node_to_control_region.get(start, 0)
-                        and not resources.contains(through.path, start))
-            if can_stay:
-                orders = list(pending_orders(replanner, owned.arrival_times[boundary]))
-                waiting = {low for low, i, high, j in orders if high == owner and j == boundary
-                           and i == boundaries.get(low, 0)}
-                can_stay = (all(a == owner or a in waiting or not resources.contains(t.path, start)
-                                or (a in states and replanner._can_actively_yield(a)
-                                    and not resources.contains(t.path[:boundaries.get(a, 0)+1], start))
-                                for a, t in engine.timelines.items()) and
-                            not blocked_chain([*orders, *locked_steps(engine)], owner, boundary, passer, len(through.path)-1))
-            if can_stay and (node is None or waiting):
+        # Avoid reversing the last issued edge if its owner can hold the lock.
+        if (boundary > 0 and outward and outward[0] == owned.path[boundary - 1] and not future
+                and owner_name and locks.get(names[start]) == owner_name and start not in protected
+                and not replanner.node_to_control_region.get(start, 0) and not resources.contains(through.path, start)):
+            orders = list(pending_orders(replanner, owned.arrival_times[boundary]))
+            waiting = {low for low, i, high, j in orders if high == owner and j == boundary
+                       and i == boundaries.get(low, 0)}
+            if (waiting and all(a == owner or a in waiting or not resources.contains(t.path, start)
+                    or (a in engine.terminal_owners and t.path[-1] == start and not resources.contains(t.path[:-1], start))
+                    for a, t in engine.timelines.items())
+                    and not blocked_chain([*orders, *locked_steps(engine)], owner, boundary, passer, len(through.path)-1)):
                 outward = []
-            elif node is None:
-                continue
         hold_index = boundary + len(outward)
         if outward:
             # Return to the last station shared with the original approach.
@@ -1144,34 +768,15 @@ def plan_terminal_passage(replanner, states, infos, boundaries, node_stay_time, 
             retreat = list(reversed(back[common:-1]))
             if tail and retreat and any(n == tail[0] for n, _ in replanner.planner.get_neighbors(outward[-1])):
                 retreat = []
-            # A siding that forces a return through a neighbour's destination
-            # cannot unlock a closed chain. Leave the through-bay for a vehicle
-            # which can rejoin beyond its own starting lock.
-            if start in retreat and any(other != owner and tl.path[-1] == start
-                                        for other, tl in engine.timelines.items()):
-                locks_ahead = list(locked_steps(engine))
-                if any(edge[0] == owner and blocked_chain(locks_ahead, *edge) for edge in locks_ahead):
-                    continue
             detour = owned.path[: boundary + 1] + outward + retreat + tail
             info = next(item for item in infos if item['id'] == owner)
             info['path'] = detour
             states[owner].path = detour
             engine.build_initial(infos, node_stay_time=node_stay_time, preserve_ledgers=True)
-            release = costs[outward[-1]][0]
-            if release:
-                until = release + replanner.safety_interval
-                depart = engine.timelines[owner].leave_times[boundary]
-                if depart < until:
-                    wait = replanner.generate_wait_plan(
-                        states[owner], 'low', start, depart, until, 'terminal: wait for issued transit',
-                        action_occurrence=replanner._occurrence_at_index(detour, boundary))
-                    engine.apply_replan_results([wait], default_node_stay_time=node_stay_time)
-            _clear_first_leg(replanner, states, owner, passer, boundary, hold_index, node_stay_time)
             owned = engine.timelines[owner]
-            through = engine.timelines[passer]
         hold = owned.path[hold_index]
         returning = resources.path(owned.path[hold_index+1:])
-        gate = max(i for i, n in enumerate(through.path) if resources.key(n) in returning)
+        gate = len(through.path)-1 if future else max(i for i, n in enumerate(through.path) if resources.key(n) in returning)
         clear = through.unlock_times[gate]
         departure = owned.leave_times[hold_index]
         wait = replanner.generate_wait_plan(states[owner], 'low', hold, departure,

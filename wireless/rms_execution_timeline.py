@@ -1,39 +1,108 @@
 """Request-local controller execution facts; no additional RMS wire fields."""
+import json
 import math
+from planner_core.wait_rules import WAIT_LOCK_EPSILON, UNKNOWN_REGION_RENEWAL_WAIT, _EPS, _legacy_wait_padding_indices, remaining_nav_wait_seconds
 from threading import RLock
 
 from passage_order import PassageSession
-from planning.roles import classify_endpoints
-from planning.occupancy import (
-    _EPS, UNKNOWN_REGION_RENEWAL_WAIT, REGION_REPLAN_LEAD, _legacy_wait_padding_indices,
-    area_nodes, region_blockers, known_region_release as _known_region_release,
-    remaining_nav_wait_seconds, boundary_eta, region_replan_triggers,
-    idle_resource_conflicts, find_path_avoiding_idle_regions,
-)
 
 
-UNLOCK_FRACTION = 0.3
+UNKNOWN_REGION_WAIT = 30.0
+UNKNOWN_BUSINESS_STOP_WAIT = 18.0
+REGION_REPLAN_LEAD = 8.0
 _business_state = {}
 _business_lock = RLock()
 
 passage_session = PassageSession()
 
 
-def known_region_release(c, a, owner, origin):
-    return _known_region_release(c, a, owner, origin, UNLOCK_FRACTION)
-
-
-def business_roles(data=None, realtime_data=None, *, commit=True):
+def business_roles(data=None, realtime_data=None):
     """Retain active-only ordered business metadata for segmented/RT requests."""
     with _business_lock:
-        state = _business_state if commit else _business_state.copy()
-        return classify_endpoints(state, data, realtime_data)
+        if data is not None:
+            for agent in data['agents']:
+                robot = agent['robotName']
+                start, end = agent['startPoint'], agent['endPoint']
+                old = _business_state.get(robot)
+                run = data['robotRunDTOListMap'].get(robot)
+                if run is None and old and old['end'] == end:
+                    continue
+                if run is None:
+                    seq = old['seq'] if (old and old['end'] == start and old['cursor'] < len(old['seq'])
+                                        and old['seq'][old['cursor']] == end) else []
+                else:
+                    seq = list(run['stationList'])
+                if old and old['seq'] == seq and old['end'] == end:
+                    # Replanning/duplicate requests do not advance a business stage.
+                    continue
+                cursor = old['cursor'] if old and old['seq'] == seq else 0
+                if cursor == len(seq) and seq and start == seq[0]:
+                    cursor = 0
+                if cursor < len(seq) and seq[cursor] == start:
+                    cursor += 1
+                hit = next((i for i in range(cursor, len(seq)) if seq[i] == end), None)
+                role = ('intermediate' if hit is not None and hit + 1 < len(seq)
+                        else 'final' if hit is not None else 'unknown')
+                _business_state[robot] = {'seq': seq, 'cursor': hit + 1 if hit is not None else cursor,
+                                          'end': end, 'role': role}
+                if old and old['end'] != end:
+                    _business_state[robot]['previous'] = {'role': old['role'], 'end': old['end']}
+        roles = {robot: {'role': value['role'], 'end': value['end'],
+                         'next': value['seq'][value['cursor']] if value['role'] == 'intermediate' else None,
+                         'next_is_final': value['role'] == 'intermediate' and value['cursor'] == len(value['seq']) - 1}
+                 for robot, value in _business_state.items()}
+        if realtime_data is not None:
+            ends = {a['robotName']: a['endPoint'] for a in realtime_data['agents']}
+            locks = realtime_data['lockedStations']
+            for robot, value in _business_state.items():
+                previous = value.get('previous')
+                if previous and (ends.get(robot) == previous['end'] or (
+                        robot not in ends and locks.get(previous['end']) == robot
+                        and locks.get(value['end']) != robot)):
+                    # A queued/transition frame can still describe the preceding
+                    # stage. Interpret its endpoint; do not advance cached state.
+                    roles[robot] = dict(previous)
+        return roles
 
 
 def is_intermediate(map_data, agv_id):
     from wireless.rds_http_interface_package.rms_conversion_layer import robot_id_for_name
     return any(robot_id_for_name(robot) == agv_id and role['role'] == 'intermediate'
                 for robot, role in map_data.get('rms_context', {}).get('business_roles', {}).items())
+
+
+def find_path_avoiding_idle_regions(map_data, task, planner):
+    """Prefer a detour around reported idle occupancy; retain facts for waiting."""
+    from wireless.astar_module import AStarPlanner, NoPathError
+    context = map_data.get('rms_context', {})
+    blocked = set()
+    for area in context.get('control_areas', []):
+        owners = {context.get('locked_stations', {}).get(point)
+                  for point in area['areaContainPoints']}
+        if area.get('occupiedStatus') == 1:
+            owners.add(area.get('robotId'))
+        idle = {owner for owner in owners if owner and owner != task.get('rms_robot_name')
+                and (owner not in context.get('agv_id_by_robot_name', {})
+                     or owner in context.get('parked_locks', {}).values())
+                and not context.get('running_task_map', {}).get(owner)
+                and not context.get('nav_task_queue_map', {}).get(owner)}
+        if idle:
+            blocked.update(area_nodes(map_data, area))
+    occupied_nodes = {node for (_, name), node in map_data['node_id_by_group_and_name'].items()
+                      if context.get('parked_locks', {}).get(name) not in (None, task.get('rms_robot_name'))}
+    exclusions = [blocked | occupied_nodes] if blocked else []
+    if occupied_nodes and occupied_nodes not in exclusions:
+        exclusions.append(occupied_nodes)
+    for excluded in exclusions:
+        search_map = dict(map_data, node_enabled=map_data['node_enabled'].copy())
+        for node in excluded:
+            search_map['node_enabled'].flat[node] = 0
+        try:
+            return AStarPlanner(search_map).find_path_for_task(task)
+        except NoPathError:
+            continue
+    # Unknown release is not a forbidden area; the conflict iteration adds wait.
+    return planner.find_path_for_task(task)
 
 
 def apply_parked_locks(map_data, departing_robots=(), stationary_locks=None):
@@ -80,8 +149,12 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
     dispatched work.  ``navTaskQueueMap`` supplies the not-yet-dispatched tail.
     """
     del allow_unreported_stationary_task  # public-call compatibility
-    from planning.dispatch import execution_queues, remaining_issued
-    running, queued = execution_queues(data, robot, error_type)
+    running = list(data.get('runningTaskMap', {}).get(robot, []) or [])
+    queued = list(data.get('navTaskQueueMap', {}).get(robot, []) or [])
+    if len({s.get('taskId') for s in queued}) != len(queued):
+        raise error_type(f'{robot}: nav queue contains duplicate taskIds')
+    if any(a.get('endPoint') != b.get('startPoint') for a, b in zip(queued, queued[1:])):
+        raise error_type(f'{robot}: nav queue is not continuous')
 
     package = data.get('taskStatusMap', {}).get(robot, {}).get('task_status_package') or {}
     current = select_status(package, running) if running else None
@@ -111,17 +184,38 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
     start_index = int(current_index or 0)
     if current is not None and current_index is not None and current.get('status') == 4:
         start_index += 1
-    dispatched = remaining_issued(running, queued, start_index, robot, error_type)
+    dispatched = list(running[start_index:])
+    # RDS self-loop timers alone are not robot-controller motion. Preserve the
+    # existing convention: their remaining duration comes from the nav queue.
+    if not any(s['startPoint'] != s['endPoint'] for s in dispatched):
+        dispatched = []
+    if dispatched:
+        dispatched_ids = {
+            step.get('taskId') for step in dispatched
+            if step.get('taskId') not in (None, '')
+        }
+        queued = [step for step in queued if step.get('taskId') not in dispatched_ids]
+        if (any(a.get('endPoint') != b.get('startPoint')
+                for a, b in zip(dispatched, dispatched[1:]))
+                or (queued and dispatched[-1].get('endPoint') != queued[0].get('startPoint'))):
+            # The maps are not atomic. Prefer the remaining queue over guessing
+            # how a stale controller report should join it.
+            current_step = None
+            current_index = None
+            dispatched = []
+            fraction = None
 
     if current_step is None and not queued and running:
         completed_node = lookup.get((group, running[-1].get('endPoint')))
 
-    raw_steps = running + queued
+    raw_steps = running + list(data.get('navTaskQueueMap', {}).get(robot, []) or [])
     padding_task_ids = {
         raw_steps[index].get('taskId') for index in _legacy_wait_padding_indices(raw_steps)
     }
     steps = dispatched + queued
     dispatched_count = len(dispatched)
+    if any(a.get('endPoint') != b.get('startPoint') for a, b in zip(steps, steps[1:])):
+        raise error_type(f'{robot}: remaining runtime queue is not continuous')
 
     path, moves, waits, slots, fixed_waits, fixed_slots = [], {}, {}, {}, {}, {}
     boundary = 0
@@ -141,11 +235,6 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
             duration = 0.0 if s.get('taskId') in padding_task_ids else length
             waits[pos] = waits.get(pos, 0.0) + duration
             slots[pos] = slots.get(pos, 0) + 1
-            # A wait queued on the vehicle behind a move cannot already have
-            # elapsed. It occupies this visit but must never be sent again.
-            if i < dispatched_count:
-                fixed_waits[pos] = fixed_waits.get(pos, 0.0) + duration
-                fixed_slots[pos] = fixed_slots.get(pos, 0) + 1
         else:
             moves[pos] = length * (1.0 - fraction if i == 0 and current_step is not None else 1.0)
             path.append(b)
@@ -158,21 +247,20 @@ def execution_profile(data, robot, lookup, group, select_status, error_type,
     lock_nodes = {name: (topology.station_on_path(group, name, path) if topology is not None
                          else lookup.get((group, name))) for name, owner in data['lockedStations'].items() if owner == robot}
     locks = {node for node in lock_nodes.values() if node is not None}
-    # A previous step may already be complete while its source lock still
-    # appears in the same packet. Keep the lock for current ownership checks.
-    # It cannot tell us when an unissued return visit will start.
-    completed_ids = {s.get('task_id') for s in package.get('task_status_list') or ()
-                     if s.get('status') == 4}
-    departed = {lock_nodes[s['startPoint']] for s in running[:start_index]
-                if s.get('taskId') in completed_ids and s['startPoint'] != s['endPoint']
-                and s['startPoint'] in lock_nodes}
     inferred = set()
-    if current_move and float(fraction or 0.0) < UNLOCK_FRACTION and path[0] not in locks:
+    if current_move and float(fraction or 0.0) < .3 and path[0] not in locks:
         inferred.add(path[0])
     return dict(path=path, boundary=boundary, moves=moves, waits=waits, slots=slots,
                 fixed_waits=fixed_waits, fixed_slots=fixed_slots, current_move=current_move,
                 fraction=float(fraction or 0.0),
-                locks=locks, inferred_locks=inferred, departed=departed, origin=0.0)
+                locks=locks, inferred_locks=inferred, origin=0.0)
+
+
+def boundary_eta(profile, speed):
+    boundary = profile['boundary']
+    return (float(profile['origin'])
+            + sum(value / speed for i, value in profile['moves'].items() if i < boundary)
+            + sum(value for i, value in profile['fixed_waits'].items() if i < boundary))
 
 
 def apply_execution_timing(profile, path, speed, base_stay, arrivals, leaves, unlocks,
@@ -204,12 +292,12 @@ def apply_execution_timing(profile, path, speed, base_stay, arrivals, leaves, un
         if i < len(path) - 1:
             full_move = move_time(path[i], path[i + 1], speed)
             duration = profile['moves'][i] / speed if i < boundary else full_move
-            unlock_delay = duration * UNLOCK_FRACTION
+            unlock_delay = duration * .3
             if i == 0 and profile['current_move']:
                 # Remaining time to the original edge's 30% point, not 30%
                 # of the remaining edge. At/after 30% the source is released.
                 fraction = profile['fraction']
-                unlock_delay = max(0., UNLOCK_FRACTION - fraction) * (duration / (1 - fraction) if fraction < 1 else 0.)
+                unlock_delay = max(0., .3 - fraction) * (duration / (1 - fraction) if fraction < 1 else 0.)
             unlocks[i] = leaves[i] + unlock_delay
             t = leaves[i] + duration
         else:
@@ -222,7 +310,7 @@ def reservation_windows(profile, path, arrivals, leaves, unlocks, extras, ahead)
     boundary = profile['boundary']
     for i in range(len(path)):
         count = profile['slots'].get(i, 0) if i <= boundary else 0
-        if float(extras.get(i, 0.)) > 1e-9 or (i == boundary and profile['fixed_waits'].get(i, 0.) > 1e-9):
+        if float(extras.get(i, 0.)) > 1e-9:
             count = max(count, profile.get('fixed_slots', {}).get(i, 0) + 3)
         raw_indices.extend([i] * (count + 1))
         raw_unlocks.extend([leaves[i]] * count + [unlocks[i]])
@@ -230,7 +318,7 @@ def reservation_windows(profile, path, arrivals, leaves, unlocks, extras, ahead)
     origin = float(profile['origin'])
     for raw, i in enumerate(raw_indices):
         start = origin if raw <= ahead else raw_unlocks[raw - ahead - 1]
-        if i == 0 and profile['current_move'] and profile['fraction'] >= UNLOCK_FRACTION and path[i] not in profile['locks']:
+        if i == 0 and profile['current_move'] and profile['fraction'] >= .3 and path[i] not in profile['locks']:
             continue
         if i in merged:
             merged[i] = (min(merged[i][0], start), max(merged[i][1], unlocks[i]))
@@ -239,7 +327,253 @@ def reservation_windows(profile, path, arrivals, leaves, unlocks, extras, ahead)
     # Actual locks override forecast lock starts, including a still-held source.
     for node in profile['locks'] | profile['inferred_locks']:
         i = next((i for i, value in enumerate(path) if value == node), None)
-        if i is None or (i > boundary and node in profile.get('departed', ())):
-            continue
-        merged[i] = (origin, max(origin, unlocks[i]))
+        if i is not None:
+            merged[i] = (origin, max(origin, unlocks[i]))
     return merged
+
+
+
+def area_nodes(md,a):
+    return {node for (_,name),node in md['node_id_by_group_and_name'].items() if name in a['areaContainPoints']}
+
+def known_region_release(c,a,owner,origin):
+    running=c['running_task_map'].get(owner,[]);queue=c['nav_task_queue_map'].get(owner,[])
+    steps=running+queue
+    if not steps or steps[-1]['endPoint'] in a['areaContainPoints']:return None
+    pkg=c['task_status_map'].get(owner,{}).get('task_status_package') or {}
+    from wireless.rds_http_interface_package.rms_conversion_layer import select_current_task_status
+    current=select_current_task_status(pkg,running) if running else None
+    if running and (current is None or current['status'] not in (2,4)):return None
+    idx=next((i for i,t in enumerate(steps) if current and t['taskId']==current['task_id']),0)
+    pct=float(pkg.get('percentage',0))/100 if running else 0
+    if current and current['status']==4:idx+=1;pct=0
+    if idx>=len(steps):return None
+    elapsed=0;end=0;inside=set(a['areaContainPoints'])
+    for i,t in enumerate(steps[idx:]):
+        length=t['totalCurveLength'];length=0 if t['startPoint']==t['endPoint'] and length<=.00100001 else length
+        fraction=pct if i==0 and running else 0
+        if t['startPoint'] in inside:
+            release_fraction=1 if t['endPoint'] in inside or t['startPoint']==t['endPoint'] else .3
+            end=max(end,elapsed+length*max(0,release_fraction-fraction))
+        if t['endPoint'] in inside:end=max(end,elapsed+length*max(0,1-fraction))
+        elapsed+=length*max(0,1-fraction)
+    return origin+end
+
+
+def region_blockers(md,tl):
+    c=md['rms_context'];origin=min((t.start_time for t in tl.timelines.values()),default=0)
+    output=[]
+    for a in c['control_areas']:
+        nodes=area_nodes(md,a);owners={c['locked_stations'][name] for name in a['areaContainPoints'] if name in c['locked_stations']}
+        if a.get('occupiedStatus')==1 and a.get('robotId'):owners.add(a['robotId'])
+        for owner in owners:
+            if ((owner in c['agv_id_by_robot_name']
+                 and owner not in c.get('parked_locks', {}).values())
+                    or c['running_task_map'].get(owner)
+                    or c['nav_task_queue_map'].get(owner)):
+                continue
+            release=known_region_release(c,a,owner,origin)
+            output.append((a,nodes,owner,release if release is not None else origin+UNKNOWN_REGION_WAIT,
+                           release is None))
+    return output
+
+def idle_resource_conflicts(tl, states, md, handled=()):
+    """Report occupied resources after route search, for the normal iteration."""
+    from wireless.conflict_module import ConflictDetail, ConflictType
+    context = md.get('rms_context')
+    if not context:
+        return []
+    origin = min((t.start_time for t in tl.timelines.values()), default=0)
+    conflicts = []
+    areas = region_blockers(md, tl)
+    covered = set().union(*(nodes for _, nodes, _, _, _ in areas)) if areas else set()
+    resources = [(ConflictType.REGION, area['areaName'], nodes, owner, release, unknown,
+                   {'region_id': area['region_id']})
+                 for area, nodes, owner, release, unknown in areas]
+    for point, owner in context.get('parked_locks', {}).items():
+        if context['running_task_map'].get(owner) or context['nav_task_queue_map'].get(owner):
+            continue
+        nodes = set(md['node_ids_by_name'].get(point, ())) - covered
+        if nodes:
+            node = min(nodes)
+            resources.append((ConflictType.NODE_CROSSING, str(node), nodes, owner,
+                              origin + UNKNOWN_BUSINESS_STOP_WAIT, True, {'node_index': node}))
+    for kind, location, nodes, owner, release, unknown, info in resources:
+        for aid, timeline in tl.timelines.items():
+            if aid not in states or context['robot_name_by_agv_id'][aid] == owner:
+                continue
+            if (aid, kind, location, owner) in handled:
+                continue
+            boundary = tl.rms_replan_start_indices.get(aid, 0)
+            windows = [window for node in nodes for window in timeline.node_windows.get(node, [])
+                       if window.path_index >= boundary and (unknown or window.start < release + 2)]
+            if not windows:
+                continue
+            first = min(windows, key=lambda window: window.start)
+            details = dict(info, resource_release=release, unknown_release=unknown,
+                           resource_wait_duration=release-origin if unknown else None,
+                           resource_owner=owner, resource_nodes=tuple(nodes),
+                           first_path_index=first.path_index, conflict_start=first.start)
+            conflicts.append(ConflictDetail(kind, [aid], location, 1, details, 'IDLE_RESOURCE'))
+    return conflicts
+
+def region_replan_triggers(self,ri,tl,payload,previous_areas=None,released_waits=None):
+    from wireless.conflict_module import ConflictDetail, ConflictType
+    from wireless.rds_http_interface_package.rms_conversion_layer import robot_id_for_name
+    if tl is None:return []
+    md=ri.map_data;c=md['rms_context'];roles=c.get('business_roles',{});origin=min((t.start_time for t in tl.timelines.values()),default=0);triggers=[]
+    def idle_owner(owner):
+        return (bool(owner) and (owner not in c['agv_id_by_robot_name']
+                                 or owner in c.get('parked_locks', {}).values())
+                and not c['running_task_map'].get(owner)
+                and not c['nav_task_queue_map'].get(owner))
+    initial=self.source_map_data['rms_context'];records=initial.get('deferred_region_waits',[])
+    previous_data=self.history[-1].payload['data'] if self.history else None
+    previous=(previous_areas if previous_areas is not None else
+              self.history[-1].payload['data']['controlAreas'] if self.history
+              else initial.get('control_areas_full',[]))
+    before={a['areaName']:a for a in previous}
+    after={a['areaName']:a for a in payload['data']['controlAreas']}
+    changed={name for name in before.keys()|after.keys() if before.get(name)!=after.get(name)}
+    current_names={a['areaName'] for a in c['control_areas']}
+    # Keep the previous geometry for a removed area so its affected routes can
+    # be selected even though the current frame no longer contains the area.
+    old_areas={a['areaName']:a for a in initial.get('control_areas', [])}
+    areas=list(c['control_areas'])
+    for index, raw in enumerate(previous):
+        if raw['areaName'] not in changed:continue
+        old=old_areas.get(raw['areaName'])
+        if old is None:
+            old=dict(raw,areaContainPoints=json.loads(raw['areaContainPoints']),region_id=index+1)
+        old_areas[raw['areaName']]=old
+        if raw['areaName'] not in current_names:areas.append(old)
+    for a in areas:
+        nodes=area_nodes(ri.map_data,a)
+        if a['areaName'] in changed and a['areaName'] in old_areas:
+            nodes.update(area_nodes(ri.map_data,old_areas[a['areaName']]))
+        locked={c['locked_stations'][name] for name in a['areaContainPoints'] if name in c['locked_stations']}
+        occupied=a['areaName'] in current_names and (a.get('occupiedStatus')==1 or bool(locked))
+        for aid,t in tl.timelines.items():
+            name=c['robot_name_by_agv_id'][aid]
+            previous_area=before.get(a['areaName']) or {}
+            current_area=after.get(a['areaName']) or {}
+            released_to_self=(previous_area.get('occupiedStatus')==1
+                              and previous_area.get('robotId') not in (None,'',name)
+                              and (current_area.get('occupiedStatus')!=1
+                                   or current_area.get('robotId')==name)
+                              and not (locked-{name}))
+            if (a.get('robotId')==name or locked=={name}) and not released_to_self:continue
+            hits=[w for n in nodes for w in t.node_windows.get(n,[]) if w.end>origin]
+            if not hits:continue
+            remembered=[r for r in records if r['agv']==aid and r['region']==a['areaName'] and r.get('unknown',True)]
+            entry=min(w.start for w in hits)
+            reason=None
+            if a['areaName'] in changed:reason='REGION_CHANGED'
+            elif occupied:
+                renewal_due=False
+                if previous_data is not None and remembered:
+                    wait_nodes={r['node'] for r in remembered}
+                    previous_wait=sum(remaining_nav_wait_seconds(previous_data,name,node)
+                                      for node in wait_nodes)
+                    current_wait=sum(remaining_nav_wait_seconds(payload['data'],name,node)
+                                     for node in wait_nodes)
+                    # Fire once when the un-dispatched protection crosses five
+                    # seconds. The zero crossing also drains an old 5/.001
+                    # renewal suffix without repeated notifications.
+                    renewal_due=(
+                        previous_wait>UNKNOWN_REGION_RENEWAL_WAIT+_EPS
+                        and current_wait<=UNKNOWN_REGION_RENEWAL_WAIT+_EPS
+                    ) or (
+                        _EPS<previous_wait<=UNKNOWN_REGION_RENEWAL_WAIT+_EPS
+                        and current_wait<=_EPS
+                    )
+                impending=entry-origin<=REGION_REPLAN_LEAD
+                owner=a.get('robotId') or next(iter(locked - {name}),None)
+                owner_id=c['agv_id_by_robot_name'].get(owner);owner_tl=tl.timelines.get(owner_id)
+                release=known_region_release(c,a,owner,origin)
+                wire_exits=release is not None
+                unknown=(not owner_tl or not any(n not in nodes for n in owner_tl.path)) and not wire_exits
+                if idle_owner(owner) and unknown and (renewal_due if remembered else True):reason='OCCUPIED_ENTRY_DEADLINE'
+                elif not owner_tl and wire_exits:
+                    if release is not None and origin<release and impending and any(w.start<release and w.end>origin for w in hits):reason='KNOWN_REGION_WINDOW_OVERLAP'
+            if reason:
+                self._unknown_region_dependencies=getattr(self,'_unknown_region_dependencies',set())|set(a['areaContainPoints'])|{w['startPoint'] for w in payload['data']['runningTaskMap'].get(name,[])+payload['data']['navTaskQueueMap'].get(name,[])}|{w['endPoint'] for w in payload['data']['runningTaskMap'].get(name,[])+payload['data']['navTaskQueueMap'].get(name,[])}
+                triggers.append(ConflictDetail(ConflictType.REGION,[aid],a['areaName'],1,{'region_id':a['region_id'],'conflict_start':max(entry,origin)},reason))
+    previous_locks=(previous_data['lockedStations'] if previous_data is not None
+                    else initial.get('locked_stations',{}))
+    station_locks=dict(c.get('locked_stations',{}))
+    station_locks.update(c.get('parked_locks',{}))
+    watched={point:owner for point,owner in initial.get('parked_locks',{}).items()
+             if idle_owner(owner)}
+    if previous_data is not None:
+        watched.update({point:owner for point,owner in previous_locks.items()
+                        if idle_owner(owner)
+                        and not previous_data['runningTaskMap'].get(owner)
+                        and not previous_data['navTaskQueueMap'].get(owner)})
+    for point,owner in watched.items():
+        if previous_locks.get(point)==owner and point not in station_locks:
+            for node in md['node_ids_by_name'].get(point, ()):
+                for aid, t in tl.timelines.items():
+                    if any(w.end > origin for w in t.node_windows.get(node, ())):
+                        triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,[aid],str(node),1,
+                                                       {'node_index':node,'conflict_start':origin},'STATION_RELEASED'))
+    # A moving owner can release a resource while an old avoidance wait still
+    # makes the remaining timelines conflict-free. Reconsider that wait too.
+    releases=dict(released_waits or {})
+    releases.update({point:owner for point,owner in previous_locks.items()
+                     if point not in station_locks})
+    for aid,t in tl.timelines.items():
+        robot=c['robot_name_by_agv_id'][aid]
+        execution=c['execution_profiles'][aid]
+        boundary=int(tl.rms_replan_start_indices.get(aid,0))
+        planned=self.execution_paths_by_agv.get(aid,[])
+        extras=self.scheduled_extra_stay_by_agv_index.get(aid,{})
+        wait_nodes={self._execution_node_keys[aid][node]
+                    for index,node in enumerate(planned) if extras.get(index,0)>_EPS}
+        waits=[index for index,seconds in execution['waits'].items()
+               if index>=boundary and seconds-execution['fixed_waits'].get(index,0)>_EPS
+               and md['node_keys'][t.path[index]] in wait_nodes]
+        if not waits or not releases:continue
+        # Only the first foreign lock after the first adjustable wait matters
+        # for this optional release-triggered reevaluation. Reuse prior locks
+        # and the existing carried release during scope confirmation.
+        for index in range(min(waits)+1,len(t.path)):
+            node=t.path[index]
+            point=md['node_names'][node]
+            owner=station_locks.get(point,previous_locks.get(point,releases.get(point)))
+            if owner is None or owner==robot:continue
+            if releases.get(point)==owner and point not in station_locks:
+                triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,[aid],str(node),1,
+                    {'node_index':node,'conflict_start':origin,
+                     'released_point':point,'released_owner':owner},'WAIT_RESOURCE_RELEASED'))
+            break
+    for point,owner in station_locks.items():
+        known_stop=(roles.get(owner,{}).get('role') in ('intermediate','final')
+                    and roles[owner]['end']==point)
+        parked=(c.get('parked_locks',{}).get(point)==owner and idle_owner(owner))
+        if not known_stop and not parked:continue
+        owner_id = robot_id_for_name(owner)
+        ot = tl.timelines.get(owner_id)
+        if ot and md['node_names'][ot.path[-1]] != point:
+            continue
+        for aid, t in tl.timelines.items():
+            if aid == owner_id:
+                continue
+            hits = ((w, node) for node in md['node_ids_by_name'].get(point, ())
+                    for w in t.node_windows.get(node, ()) if w.end > origin)
+            w, node = min(hits, key=lambda visit: visit[0].start, default=(None, None))
+            was_moving = bool(previous_data and (
+                previous_data['runningTaskMap'].get(owner)
+                or previous_data['navTaskQueueMap'].get(owner)))
+            from wireless.terminal_occupancy import reported_parked
+            parked_now = parked and was_moving and reported_parked(c, owner, point)
+            constraints_changed = bool(previous_data and
+                previous_data['forbiddenArea'] != payload['data']['forbiddenArea'])
+            if w and (w.start-origin<=REGION_REPLAN_LEAD or parked_now
+                      or (parked and constraints_changed)):
+                ids=[aid] if parked or owner_id not in tl.timelines else [owner_id,aid]
+                triggers.append(ConflictDetail(ConflictType.NODE_CROSSING,ids,str(node),1,
+                                               {'node_index':node,'conflict_start':max(origin,w.start)},
+                                               'STATION_WAIT_RENEWAL' if parked else 'temporary stop renewal'))
+
+    return triggers

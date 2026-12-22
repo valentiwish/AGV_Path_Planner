@@ -1,9 +1,8 @@
 """Original active-request parsing, logging and error responses, shared once."""
 import asyncio
-import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
-from threading import BoundedSemaphore
+from contextvars import copy_context
+import time
 import traceback
 from typing import Any
 
@@ -21,29 +20,13 @@ from optical.rds_http_interface_package.rms_conversion_layer import ContractErro
 CONTRACT_ERRORS = (WirelessContractError, OpticalContractError)
 
 
-# The original bytes stay immutable until the log sink has written them.
-# Limit queued requests. On congestion apply backpressure off the HTTP event loop.
-_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="active-request-log")
-_space = BoundedSemaphore(16)
+# Single shared worker for both modes. Never queue ACKs or realtime frames here.
+_PREVIEW_WORKER = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rds-preview")
 
 
-def _write(raw, fields):
-    try:
-        active_request_body_log(raw, **fields)
-    except Exception:
-        logging.getLogger(__name__).exception("active request log failed for %s", fields["request_id"])
-    finally:
-        _space.release()
-
-
-async def _enqueue(raw, **fields):
-    if not _space.acquire(blocking=False):
-        await asyncio.to_thread(_space.acquire)
-    try:
-        _writer.submit(_write, raw, fields)
-    except Exception:
-        _space.release()
-        raise
+async def run_preview(prepare, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_PREVIEW_WORKER, copy_context().run, prepare, *args)
 
 
 def _exception_location(exc: BaseException) -> str:
@@ -91,7 +74,7 @@ async def handle_active_request(request: Request, resolve):
         raw_body = await request.body()
         trace.mark("请求体读取完成")
         try:
-            await _enqueue(
+            active_request_body_log(
                 raw_body, request_id=trace.request_id, received_at=received_at,
                 client_ip=trace.client_ip,
                 content_type=request.headers.get("content-type", "-"),
@@ -99,7 +82,7 @@ async def handle_active_request(request: Request, resolve):
         except Exception as exc:
             trace.mark("完整主动规划请求日志写入失败", ok=False, error=str(exc))
         else:
-            trace.mark("原始请求日志已入队")
+            trace.mark("原始请求日志写入完成")
         payload = await request.json()
         trace.mark(
             "规划任务数据接收成功",
@@ -111,7 +94,7 @@ async def handle_active_request(request: Request, resolve):
         _exact_keys(root, ("data",), "request")
         data = _obj(root.get("data"), "request.data")
         validate, accept = resolve(data)
-        validate(data)
+        await run_preview(validate, data)
     except CONTRACT_ERRORS as exc:
         return _invalid_input(trace, exc)
     except Exception as exc:
