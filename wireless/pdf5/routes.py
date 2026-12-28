@@ -9,6 +9,7 @@ from wireless.rds_http_interface_package.interface_socketio_realtime import Push
 from wireless.rds_http_interface_package.planner_config import rds_base_url, pusher_go_url
 from wireless.rds_http_interface_package.rms_conversion_layer import ContractError
 from .service import Service, BAD_REQUEST
+from .audit import admission, event
 
 
 class Subscriber(PusherGoRealtimeClient):
@@ -40,16 +41,22 @@ def validate_active_data(data):
 
 
 async def accept_active_request(payload, trace, received_at, *, validated=False):
-    reply = await run_preview(service.active, payload)
-    trace.mark("WiFi 2.7.2", taskId=reply.get("taskId"), ok=reply["status"]=="success")
+    try:
+        reply = await run_preview(service.active, payload, received_at)
+    except Exception as exc:
+        event("主动受理异常", request_id=trace.request_id, error=exc)
+        raise
+    admission(trace, reply)
     return reply
 
 
 async def path_planning_ack(request):
+    ack = None
     try:
         ack = await request.json()
         await run_in_threadpool(service.ack, ack)
     except BAD_REQUEST as exc:
+        event("主动 ACK 无效", ack.get("taskId") if isinstance(ack, dict) else None, error=exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return Response(status_code=200)
 

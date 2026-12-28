@@ -6,6 +6,7 @@ from math import isfinite
 
 from rds_planner import check_data
 from rds_planner.contract import require, name
+from rds_planner.model import same_steps, unpack
 from rms_topology import resolve_elevator_edges
 from wireless.rds_http_interface_package.planner_config import allowed_area_types
 
@@ -87,6 +88,39 @@ def running_view(data):
                 pkg["percentage"] = 100 * ((length-distance)/length)
 
 
+def remove_issued_overlap(data):
+    """Trim only a proven running suffix mirrored at the head of the NAV queue."""
+    anchors = {a["robotName"]: a["startPoint"] for a in data["agents"]}
+    for n, issued in data["runningTaskMap"].items():
+        queue = data["navTaskQueueMap"].get(n)
+        if not issued or not queue:
+            continue
+        sent = [t["taskId"] for t in issued]
+        pending = [t["taskId"] for t in queue]
+        shared = set(sent).intersection(pending)
+        if not shared:
+            continue
+        count = len(shared)
+        prefix, rest = queue[:count], queue[count:]
+        suffix = issued[-count:]
+        require(sent[-count:] == pending[:count] and set(pending[:count]) == shared
+                and shared.isdisjoint(sent[:-count]) and shared.isdisjoint(pending[count:]),
+                n + " 执行与待发任务重叠位置不明确")
+        pkg = (data["taskStatusMap"].get(n) or {}).get("task_status_package") or {}
+        flags = {t["task_id"]: t["status"] for t in pkg.get("task_status_list") or []}
+        for task, mirror in zip(suffix, prefix):
+            state = flags.get(task["taskId"])
+            require(not mirror["completed"] and state in (None, 1, 2, 3)
+                    and (task["dispatched"] or state == 2)
+                    and same_steps((unpack(task),), (unpack(mirror),)),
+                    n + " 重叠步进的路径或执行状态不一致")
+        boundary = issued[-1]["endPoint"]
+        require(anchors[n] == boundary and (not rest or rest[0]["startPoint"] == boundary)
+                and all(a["endPoint"] == b["startPoint"] for a, b in zip(issued, issued[1:])),
+                n + " 去重后执行边界不连续")
+        data["navTaskQueueMap"][n] = rest
+
+
 def normalize(raw, active):
     require(isinstance(raw, dict), "data 必须为对象")
     # Copy the mutable maps; topology rows and agent dictionaries are read only.
@@ -110,7 +144,16 @@ def normalize(raw, active):
             area["areaType"] = 4
         require(area["areaType"] in (2, 3, 4), "禁行区域须由 forbiddenArea 表达")
         require(not area["occupiedStatus"] or name(area["robotId"]), "区域占用缺少持有者")
+        if area["areaInfo"] is None:
+            area["areaInfo"] = "{}"
+        if area["areaContainPoints"] is None:
+            # Same null representation as the formal converter. A held area
+            # must never lose its exclusion because the member list is missing.
+            require(not area["occupiedStatus"], "已占用管控区域缺少站点范围")
+            area["areaContainPoints"] = "[]"
         require(isinstance(json.loads(area["areaInfo"]), dict), "区域几何信息无效")
+        require(not area["occupiedStatus"] or json.loads(area["areaContainPoints"]),
+                "已占用管控区域缺少站点范围")
     if active:
         meta = data["robotRunDTOListMap"]
         require(isinstance(meta, dict), "robotRunDTOListMap 应为对象")
@@ -123,8 +166,18 @@ def normalize(raw, active):
         rows = pkg.get("task_status_list")
         if rows is not None:
             require(isinstance(rows, list), "控制器历史应为数组")
-            pkg["task_status_list"] = [r for r in rows if not (
-                r.get("task_id") in ("", None) and r.get("status") == 4)]
+            current = {t["taskId"] for t in run.get(n, []) if not t["completed"]}
+            history = []
+            for row in rows:
+                require(isinstance(row, dict), "控制器历史项应为对象")
+                tid, status = row.get("task_id"), row.get("status")
+                if tid is None or (tid == "" and status == 4):
+                    continue
+                if status is None:
+                    require(tid not in current, n + " 当前执行任务缺少控制器状态")
+                    continue
+                history.append(row)
+            pkg["task_status_list"] = history
     running_view(data)
     external = set()
     for n in sorted((set(run) | set(nav)) - requested):
@@ -186,6 +239,7 @@ def normalize(raw, active):
             keep.append(edge)
         data["pathList"] = keep
     check_data(data, active)
+    remove_issued_overlap(data)
     for n, steps in data["runningTaskMap"].items():
         if any(t["startPoint"]==t["endPoint"] and t["totalCurveLength"]>1 for t in steps):
             from .fleet import archived_projection

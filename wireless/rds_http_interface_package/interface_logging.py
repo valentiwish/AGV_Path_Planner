@@ -70,6 +70,13 @@ def _delta_logger() -> logging.Logger:
     return _channel_logger(_DELTA_LOGGER_NAME, "RDS_DELTA_LOG_FILE", "realtime_delta.log")
 
 
+class _PayloadHandler(RotatingFileHandler):
+    def handleError(self, record):
+        # The entry point catches this and records the write failure in the
+        # interface trace. A silent drop would make a partial log look complete.
+        raise
+
+
 def _payload_logger(logger_name: str, env_name: str, default_name: str) -> logging.Logger:
     """File-only channel for complete inbound request bodies."""
     logger = logging.getLogger(logger_name)
@@ -79,7 +86,7 @@ def _payload_logger(logger_name: str, env_name: str, default_name: str) -> loggi
     logger.propagate = False
     path = _log_path(env_name, default_name)
     path.parent.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(
+    handler = _PayloadHandler(
         path,
         maxBytes=int(os.getenv("RDS_PAYLOAD_LOG_MAX_BYTES", "52428800")),
         backupCount=int(os.getenv("RDS_PAYLOAD_LOG_BACKUP_COUNT", "20")),

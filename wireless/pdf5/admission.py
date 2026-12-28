@@ -1,10 +1,37 @@
-"""Active preparation is transport-side. Returned ids always match the original agents."""
+"""Active preparation is transport-side. Freeze only requested vehicles selected for this batch."""
+from collections import Counter
 from copy import deepcopy
+import json
 from rds_planner import prepare_dispatch
 from rds_planner.contract import require
 from rds_planner.shared_goal import stage_resources
+from rds_planner.guarded import tail
 from rds_planner.model import same_steps, unpack
 
+
+
+def due_handoff(data, ids, known):
+    """Recognize an active request for the unissued last leg of a held mission."""
+    locks = data["lockedStations"]
+    cars = {a["robotName"]: a for a in data["agents"]}
+    due = []
+    for n in ids:
+        item = known.get(n)
+        if not item or data["runningTaskMap"].get(n) or data["robotForElevatorFSMMap"].get(n):
+            continue
+        bay, goal = item["node"], item["goal"]
+        if (cars[n]["startPoint"] != bay or locks.get(bay) != n or cars[n]["endPoint"] != goal
+                or goal in locks or goal in data["forbiddenArea"]["forbiddenPoints"]
+                or not tail(item) or not same_steps(tuple(map(unpack, data["navTaskQueueMap"].get(n, []))),
+                                                    tail(item))):
+            continue
+        if any(m != n and (a["endPoint"] == goal or not data["navTaskQueueMap"].get(m)
+                           and a["startPoint"] != a["endPoint"]) for m, a in cars.items()):
+            continue
+        due.append(n)
+    # There is no per-robot release token on the wire. Never guess between
+    # multiple candidates, or release a hold on a passive timer alone.
+    return due[0] if len(due) == 1 else None
 
 
 def prepare(data, ids, external, known):
@@ -46,17 +73,81 @@ def forbidden_key(area):
             frozenset((e["startPoint"], e["endPoint"]) for e in area["forbiddenPaths"]))
 
 
+def _row_key(row):
+    # Preserve all fields, direction, lengths and repeated rows. Only the
+    # containers representing unordered collections may change order.
+    return json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _path_key(edge):
+    # Match Python's numeric equality even when reordered rows need hashing.
+    # Never round fractional lengths or convert large integers to floats.
+    length = edge["curveLength"]
+    if isinstance(length, float) and length.is_integer():
+        edge = dict(edge, curveLength=int(length))
+    return _row_key(edge)
+
+
+def _area_key(area):
+    owner = area["robotId"]
+    if area["occupiedStatus"] == 0 and owner is None:
+        owner = ""
+    return _row_key(dict(area, robotId=owner, areaInfo=json.loads(area["areaInfo"]),
+                         areaContainPoints=sorted(json.loads(area["areaContainPoints"]))))
+
+
+def same_map(before, fresh):
+    """Treat list order and equivalent number encodings as wire details."""
+    for field, key in (("pathList", _path_key), ("controlAreas", _area_key)):
+        old, new = before[field], fresh[field]
+        if old != new and Counter(map(key, old)) != Counter(map(key, new)):
+            return False
+    return True
+
+
+def check_frozen_map(before, fresh):
+    require(same_map(before, fresh), "冻结时拓扑或管控已变化")
+
+
+def remaining_stops(agent, stops, issued=(), rest=()):
+    """Consume the original origin once, then only the exact issued prefix."""
+    goals = list(stops)
+    if goals and goals[0] == agent["startPoint"] and (
+            len(goals) > 1 or agent["startPoint"] != agent["endPoint"]):
+        goals.pop(0)
+    for step in issued:
+        if goals and goals[0] == step["endPoint"] and (len(goals) > 1 or not rest):
+            goals.pop(0)
+    return goals
+
+
+def frozen_stops(agent, stops, issued, rest):
+    if not issued:
+        return list(stops)
+    goals = remaining_stops(agent, stops, issued, rest)
+    boundary = issued[-1]["endPoint"]
+    # Scene consumes one leading origin on active input. Mark the origin
+    # explicitly when the next business visit repeats this same station.
+    if goals and goals[0] == boundary and (len(goals) > 1 or agent["endPoint"] != boundary):
+        goals.insert(0, boundary)
+    return goals
+
+
 def realign(planner, frame):
     """A post-request snapshot may only consume an exact queue prefix."""
     before = planner._full_active
     fresh = frame["data"]
     by_name = {a["robotName"]: a for a in fresh["agents"]}
+    before_names = {a["robotName"] for a in before["agents"]}
+    for n in by_name.keys() - before_names:
+        require(not fresh["navTaskQueueMap"].get(n) and not fresh["runningTaskMap"].get(n)
+                and fresh["lockedStations"].get(by_name[n]["startPoint"]) == n,
+                "冻结期间出现未核实的运行车辆 " + n)
     aligned = dict(before, agents=[], lockedStations=fresh["lockedStations"],
                    robotRunDTOListMap=deepcopy(before["robotRunDTOListMap"]))
     require(forbidden_key(before["forbiddenArea"]) == forbidden_key(fresh["forbiddenArea"]),
             "冻结时禁行约束已变化")
-    for key in ("controlAreas", "pathList"):
-        require(before[key] == fresh[key], "冻结时拓扑或管控已变化")
+    check_frozen_map(before, fresh)
     for key in ("navTaskQueueMap", "runningTaskMap", "taskStatusMap"):
         aligned[key] = dict(before[key])
     for old in before["agents"]:
@@ -78,10 +169,8 @@ def realign(planner, frame):
             else:
                 aligned[key].pop(n, None)
         if n in aligned["robotRunDTOListMap"]:
-            goals = aligned["robotRunDTOListMap"][n]["stationList"]
-            for step in q[:len(q)-len(rest)]:
-                if goals and goals[0] == step["endPoint"] and (len(goals)>1 or not rest):
-                    goals.pop(0)
+            meta = aligned["robotRunDTOListMap"][n]
+            meta["stationList"] = frozen_stops(old, meta["stationList"], q[:len(q)-len(rest)], rest)
     job = planner._job
     bounds = {a["robotName"]: [a["startPoint"], a["endPoint"]] for a in aligned["agents"]}
     planner.align_frozen(aligned, dict(taskId=job["task"], ids=job["ids"], boundaries=bounds))
