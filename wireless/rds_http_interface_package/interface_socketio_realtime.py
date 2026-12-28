@@ -12,12 +12,6 @@ import socketio
 from wireless.rds_http_interface_package.planner_config import pusher_go_url
 from optical.rds_http_interface_package.socketio_snapshot_gate import SnapshotEnvelopeError as OpticalSnapshotEnvelopeError
 
-from wireless.rds_http_interface_package.interface_realtime_snapshot import (
-    DISPATCHER,
-    prepare_realtime_payload,
-    submit_socketio_snapshot,
-)
-from wireless.rds_http_interface_package.socketio_snapshot_gate import SnapshotEnvelopeError, SocketIOSnapshotGate
 
 
 LOGGER = logging.getLogger(__name__)
@@ -225,7 +219,7 @@ class PusherGoRealtimeClient:
                     outcome.get("version"),
                     outcome.get("reason"),
                 )
-        except (SnapshotEnvelopeError, OpticalSnapshotEnvelopeError) as exc:
+        except OpticalSnapshotEnvelopeError as exc:
             # A malformed event is discarded.  It does not update the version
             # baseline or invalidate a prior READY frame before validUntil.
             LOGGER.warning("Socket.IO snapshot rejected: %s", exc)
@@ -311,9 +305,3 @@ class PusherGoRealtimeClient:
 
 
 SOCKETIO_REALTIME = PusherGoRealtimeClient()
-
-SNAPSHOT_GATE = SocketIOSnapshotGate(
-    prepare_payload=prepare_realtime_payload,
-    submit_payload=submit_socketio_snapshot,
-    invalidate_payload=DISPATCHER.invalidate,
-)
