@@ -33,6 +33,7 @@ class Service(Gateway):
         self.recovery = None
         self.restart = None
         self.identities = {}
+        self.confirmed_stops = {}
         self.domain = None
         self.consumer = None
         self.accepted_frames = 0
@@ -125,6 +126,8 @@ class Service(Gateway):
                 if p._job["mode"] == "active":
                     self.restart = None
                     self.recovery = None
+                    self._remember_stops(p._job["updates"].keys() | p._job.get("background", {}).keys(),
+                                         p._job["sources"])
                     self.identities.update({a["robotName"]: (a["groupName"], a["endPoint"])
                                             for a in p._full_active["agents"]})
             p.finish(tid, applied=applied)
@@ -142,6 +145,13 @@ class Service(Gateway):
         if tid in self.jobs:
             self.jobs[tid]["error"] = str(exc)
         self.finish_job(False)
+
+    def _remember_stops(self, names, sources):
+        for n in names:
+            if n in sources:
+                self.confirmed_stops[n] = sources[n]
+            else:
+                self.confirmed_stops.pop(n, None)
 
     def _job_identities(self):
         p = self.planner
@@ -167,11 +177,11 @@ class Service(Gateway):
         job = p._job
         holds = {**p._holds, **job.get("waiting", {})}
         self.deferred[tid] = (version, since, job.get("frozen_nav", {}),
-                              job["updates"].copy(), holds, self._job_identities())
+                              job["updates"].copy(), holds, self._job_identities(), job.get("sources"))
         self.finish_job(False, state="UNCONFIRMED")
 
     def _supersede(self, names):
-        for tid, (_, _, _, updates, _, _) in list(self.deferred.items()):
+        for tid, (_, _, _, updates, _, _, _) in list(self.deferred.items()):
             for n in names:
                 updates.pop(n, None)
             if not updates:
@@ -180,7 +190,7 @@ class Service(Gateway):
     def _observe_deferred(self, frame):
         p = self.planner
         visible = {a["robotName"]: (a["groupName"], a["endPoint"]) for a in frame["data"]["agents"]}
-        for tid, (version, since, old, updates, holds, identities) in list(self.deferred.items()):
+        for tid, (version, since, old, updates, holds, identities, sources) in list(self.deferred.items()):
             if time.monotonic() - since > 60:
                 del self.deferred[tid]
                 continue
@@ -202,6 +212,8 @@ class Service(Gateway):
                     if verdict or queue_evidence(data, old, {n: item}) is True}
             if seen:
                 p._memory.update(seen)
+                if sources is not None:
+                    self._remember_stops(seen, sources)
                 self.identities.update({n: visible[n] for n in seen})
                 p.sync_waiting({**{n:v for n,v in p._holds.items() if n not in seen},
                                 **{n:holds[n] for n in seen if n in holds}})
@@ -250,6 +262,7 @@ class Service(Gateway):
             self.recovery = None
             self.restart = (p._memory.copy(), deepcopy(p._holds), self.identities.copy()) if p._memory else None
             self.identities.clear()
+            self.confirmed_stops.clear()
             p.reset()
             self.manifests.clear()
             self.protection = None
@@ -294,7 +307,8 @@ class Service(Gateway):
             handoff = due_handoff(data, ids, previous)
             if handoff:
                 previous = {n: item for n, item in previous.items() if n != handoff}
-            prepared, holds, changes = prepare(data, ids, fixed, previous)
+            prepared, holds, changes, sources = prepare(
+                data, ids, fixed, previous, self.confirmed_stops, p._memory)
             requested = ids
             ids, witness = p.scope(prepared, requested, fixed, {**holds, **changes}, deadline, handoff)
             event("主动选车", requested=requested, selected=ids,
@@ -326,7 +340,7 @@ class Service(Gateway):
             if time.monotonic() >= deadline or (request_runtime and self.runtime != request_runtime):
                 self.finish_job(False)
                 return dict(status="failed", info="主动受理超时或实例已变化")
-            job.update(runtime=self.runtime, received=received, generation=request_generation,
+            job.update(runtime=self.runtime, received=received, generation=request_generation, sources=sources,
                        handoff=handoff, received_tick=received_tick, admitted_at=time.monotonic())
             self.record(job["task"], "WAITING_ACK", ids)
             self.phase = "AWAIT_ACTIVE_ACK"

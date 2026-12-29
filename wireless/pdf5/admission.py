@@ -34,7 +34,27 @@ def due_handoff(data, ids, known):
     return due[0] if len(due) == 1 else None
 
 
-def prepare(data, ids, external, known):
+def _active_stops(data, agent, seq, confirmed, memory):
+    """Only advance a repeated waybill along its confirmed route suffix."""
+    n = agent["robotName"]
+    queue = data["navTaskQueueMap"].get(n, [])
+    if not seq or n not in memory or not matches(data, {n: memory[n]}):
+        return seq
+    path, goals, _ = memory[n]
+    if not queue:
+        # An idle vehicle can be starting a new trip with the same stops.
+        running = data["runningTaskMap"].get(n, [])
+        if not running or not same_steps(path[-1:], (unpack(running[-1]),)):
+            return seq
+    if confirmed.get(n) != (agent["groupName"], agent["endPoint"], tuple(seq)):
+        return seq
+    for _, end, _ in path[:len(path)-len(queue)]:
+        if goals and end == goals[0] and (len(goals) > 1 or not queue):
+            goals = goals[1:]
+    return _with_origin(agent, list(goals), agent["startPoint"])
+
+
+def prepare(data, ids, external, known, confirmed, memory):
     require(ids, "主动请求名单为空")
     agents = {a["robotName"]: a for a in data["agents"]}
     fixed = external | {n for n, state in data["robotForElevatorFSMMap"].items() if state}
@@ -44,11 +64,15 @@ def prepare(data, ids, external, known):
     # The RDS mission can extend beyond the frozen navigation endpoint.
     # Only the ordered portion up to the last occurrence of that endpoint
     # belongs to this request. The original waybill stays with RDS.
+    sources = {}
     for n, meta in data["robotRunDTOListMap"].items():
         goal = agents[n]["endPoint"]
         seq = [v for v in meta["stationList"] if v]
         if goal in seq:
             seq = seq[:len(seq)-seq[::-1].index(goal)]
+        sources[n] = (agents[n]["groupName"], goal, tuple(seq))
+        if n not in fixed and n not in known:
+            seq = _active_stops(data, agents[n], seq, confirmed, memory)
         meta["stationList"] = seq
     goals = [a["endPoint"] for a in data["agents"]]
     changes = {}
@@ -65,7 +89,7 @@ def prepare(data, ids, external, known):
     if fixed or data["controlAreas"] or set(data["lockedStations"].values()) - set(ids):
         changes.update(stage_resources(data, {**holds, **changes}, fixed))
     require(set(changes) <= set(ids) - fixed, "不能改写固定车辆")
-    return data, holds, changes
+    return data, holds, changes, sources
 
 
 def forbidden_key(area):
@@ -74,8 +98,7 @@ def forbidden_key(area):
 
 
 def _row_key(row):
-    # Preserve all fields, direction, lengths and repeated rows. Only the
-    # containers representing unordered collections may change order.
+    # Keep all fields. Each collection chooses its own multiplicity rules.
     return json.dumps(row, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
 
 
@@ -98,11 +121,12 @@ def _area_key(area):
 
 def same_map(before, fresh):
     """Treat list order and equivalent number encodings as wire details."""
-    for field, key in (("pathList", _path_key), ("controlAreas", _area_key)):
-        old, new = before[field], fresh[field]
-        if old != new and Counter(map(key, old)) != Counter(map(key, new)):
-            return False
-    return True
+    # PDF 5 allows duplicate roads. Compare complete directional edge records.
+    old, new = before["pathList"], fresh["pathList"]
+    if old != new and set(map(_path_key, old)) != set(map(_path_key, new)):
+        return False
+    old, new = before["controlAreas"], fresh["controlAreas"]
+    return old == new or Counter(map(_area_key, old)) == Counter(map(_area_key, new))
 
 
 def check_frozen_map(before, fresh):
@@ -125,7 +149,10 @@ def frozen_stops(agent, stops, issued, rest):
     if not issued:
         return list(stops)
     goals = remaining_stops(agent, stops, issued, rest)
-    boundary = issued[-1]["endPoint"]
+    return _with_origin(agent, goals, issued[-1]["endPoint"])
+
+
+def _with_origin(agent, goals, boundary):
     # Scene consumes one leading origin on active input. Mark the origin
     # explicitly when the next business visit repeats this same station.
     if goals and goals[0] == boundary and (len(goals) > 1 or agent["endPoint"] != boundary):
