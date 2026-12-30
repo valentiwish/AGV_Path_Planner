@@ -160,10 +160,32 @@ def _with_origin(agent, goals, boundary):
     return goals
 
 
+def arrived(before, fresh, agent):
+    """Only retire a background route with proof of its final completion."""
+    n, goal = agent["robotName"], agent["endPoint"]
+    if (fresh["lockedStations"].get(goal) != n or fresh["runningTaskMap"].get(n)
+            or fresh["navTaskQueueMap"].get(n) or before["robotForElevatorFSMMap"].get(n)
+            or fresh["robotForElevatorFSMMap"].get(n)):
+        return False
+    route = before["navTaskQueueMap"].get(n) or before["runningTaskMap"].get(n)
+    if not route or route[-1]["endPoint"] != goal:
+        return False
+    pkg = (fresh["taskStatusMap"].get(n) or {}).get("task_status_package") or {}
+    return (pkg.get("target_name") == goal and
+            any(row["task_id"] == route[-1]["taskId"] and row["status"] == 4
+                for row in pkg.get("task_status_list") or []))
+
+
 def realign(planner, frame):
-    """A post-request snapshot may only consume an exact queue prefix."""
-    before = planner._full_active
-    fresh = frame["data"]
+    """Keep selected boundaries strict. Refresh background occupancy separately."""
+    job = planner._job
+    aligned = aligned_data(planner._full_active, set(job["ids"]), frame["data"])
+    bounds = {a["robotName"]: [a["startPoint"], a["endPoint"]] for a in aligned["agents"]}
+    planner.align_frozen(aligned, dict(taskId=job["task"], ids=job["ids"], boundaries=bounds))
+
+
+def aligned_data(before, selected, fresh):
+    """Refresh all dynamic maps together, preserving the active business request."""
     by_name = {a["robotName"]: a for a in fresh["agents"]}
     before_names = {a["robotName"] for a in before["agents"]}
     for n in by_name.keys() - before_names:
@@ -182,6 +204,13 @@ def realign(planner, frame):
         a = by_name.get(n)
         q = before["navTaskQueueMap"].get(n, [])
         if a is None:
+            if n not in selected and arrived(before, fresh, old):
+                # Preserve the station owner in lockedStations, but never
+                # project an already finished controller command again.
+                for key in ("navTaskQueueMap", "runningTaskMap", "robotRunDTOListMap"):
+                    aligned[key].pop(n, None)
+                aligned["taskStatusMap"][n] = fresh["taskStatusMap"][n]
+                continue
             require(not q and not before["runningTaskMap"].get(n),
                     "冻结时缺少运行车辆 "+n)
             aligned["agents"].append(old)
@@ -197,10 +226,14 @@ def realign(planner, frame):
                 aligned[key].pop(n, None)
         if n in aligned["robotRunDTOListMap"]:
             meta = aligned["robotRunDTOListMap"][n]
-            meta["stationList"] = frozen_stops(old, meta["stationList"], q[:len(q)-len(rest)], rest)
-    job = planner._job
-    bounds = {a["robotName"]: [a["startPoint"], a["endPoint"]] for a in aligned["agents"]}
-    planner.align_frozen(aligned, dict(taskId=job["task"], ids=job["ids"], boundaries=bounds))
+            consumed = max(0, len(q)-len(rest))
+            if n not in selected and not same_steps(tuple(map(unpack, q[consumed:])),
+                                                     tuple(map(unpack, rest))):
+                # A replaced background route has no proven consumed NAV prefix.
+                # Retain all pending business visits, verified by Scene.valid.
+                consumed = 0
+            meta["stationList"] = frozen_stops(old, meta["stationList"], q[:consumed], rest)
+    return aligned
 
 
 def matches(data, updates):

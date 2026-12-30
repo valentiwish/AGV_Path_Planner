@@ -9,6 +9,33 @@ from .recovery import joint
 def underway(s):
     return bool(s.park_only or getattr(s,'parked_guards',{})) or any(s.front.values()) or any(s.old.values())
 
+def direct_insert(s,n,end):
+    # A newly arriving car may reach a terminal only after the last
+    # scheduled visitor. Jump to its release, preserving every peer queue.
+    from math import ceil,isfinite
+    from .iterate import occupancy
+    route=s.route(n)
+    if not route or not s.valid(n,route):return None
+    table=occupancy(s,s.old)
+    u=s.start[n]
+    wait=(u,u,1.)
+    delay=0
+    for _ in range(32):
+        if monotonic()>=end or delay>s.cfg['maxwait']:return None
+        if delay and (u in s.shafts or not s.valid_step(n,wait)):return None
+        q=(wait,)*delay+route
+        jump=0
+        for key,a,b,_ in s.windows(n,q):
+            for lo,hi,m in table.get(key,()):
+                if m==n or a+1e-8>=hi+s.cfg['gap'] or lo+1e-8>=b+s.cfg['gap']:continue
+                if not isfinite(hi):return None
+                jump=max(jump,ceil(hi+s.cfg['gap']-a))
+        if not jump:
+            trial={**s.old,n:q}
+            return trial if s.verify(trial,[n]) else None
+        delay+=jump
+    return None
+
 def insert(s,end,strict=False):
     from .phases import isolate_active
     tic=perf_counter()
@@ -37,7 +64,13 @@ def insert(s,end,strict=False):
                     blockedIds=sorted(s.isolation['blocked']))
     plan=None
     chosen=[]
-    if not mandatory<=s.eligible or detail.get('status')=='BLOCKED':
+    if (len(fresh)==1 and mandatory==fresh and set(ids)==fresh
+            and not strict and not getattr(s,'guards',{})):
+        plan=direct_insert(s,next(iter(fresh)),min(end,monotonic()+.025))
+    if plan:
+        chosen=sorted(fresh)
+        info.update(strategy='新增任务 · 按在途车释放时刻直接插入')
+    elif not mandatory<=s.eligible or detail.get('status')=='BLOCKED':
         info['reason']='涉及已固定的冲突或不可调整车辆，保留原队列'
     elif not ids:
         if s.verify(s.old,[]):plan=s.old.copy()
@@ -54,7 +87,12 @@ def insert(s,end,strict=False):
     if detail.get('jointYield'):
         info.update(jointYield=detail['jointYield'],strategy='新增任务 · 多车联合让行')
     if not plan or not mandatory<=set(chosen) or not s.verify(plan,chosen) or monotonic()>=end:
-        info.setdefault('reason','新增任务在预算内未确认可行范围，已下发段和原队列保持不变')
+        missing=sorted(n for n in mandatory if not s.route(n))
+        blockers=sorted(set(detail.get('blockers',())))
+        code=('NO_ROUTE' if missing else 'TIME_LIMIT' if monotonic()>=end else
+              'FIXED_CONFLICT' if detail.get('status')=='BLOCKED' else 'SEARCH_UNVERIFIED')
+        info.update(failureCode=code,unreachable=missing,blockers=blockers)
+        info.setdefault('reason',f'{code} 新增任务未确认可行范围，必选车 {sorted(mandatory)}，不可达 {missing}，搜索阻挡车 {blockers}，原队列不变')
         info['status']='UNVERIFIED'
         plan=None
     else:

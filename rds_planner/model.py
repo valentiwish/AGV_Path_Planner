@@ -93,7 +93,21 @@ class Scene:
             qids={t['taskId'] for t in queue}
             status=(data['taskStatusMap'].get(n) or {}).get('task_status_package') or {}
             flags={t['task_id']:t['status'] for t in status.get('task_status_list') or []}
-            run=[t for t in data['runningTaskMap'].get(n,[]) if flags.get(t['taskId'])!=4 and not t.get('completed')]
+            running=data['runningTaskMap'].get(n,[])
+            # Some controllers report only the final completed command. If
+            # the ordered prefix and locked arrival uniquely corroborate it,
+            # do not resurrect its predecessors as live movements.
+            cut=max((i+1 for i,t in enumerate(running) if flags.get(t['taskId'])==4),default=0)
+            if cut>1:
+                prefix=running[:cut]
+                v=prefix[-1]['endPoint']
+                if (n not in self.lifts and status.get('target_name')==v and status.get('distance')==0
+                    and self.locks.get(v)==n and (running[cut]['startPoint'] if cut<len(running) else a)==v
+                    and all(l['endPoint']==r['startPoint'] for l,r in zip(prefix,prefix[1:]))
+                    and len({t['taskId'] for t in running})==len(running)
+                    and all(t['taskId'] not in qids and flags.get(t['taskId']) in (None,4) for t in prefix)):
+                    running=running[cut:]
+            run=[t for t in running if flags.get(t['taskId'])!=4 and not t.get('completed')]
             issued=[t for t in run if t['taskId'] not in qids or t['dispatched'] or flags.get(t['taskId'])==2]
             if any(t['taskId'] in qids for t in issued):
                 raise ValueError(n+' 下发边界与剩余队列重叠，等待下一帧')

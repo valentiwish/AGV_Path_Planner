@@ -1,4 +1,4 @@
-"""PDF5 wire membership and immutable running queues. Adapted from 2.7.2 pdf5_adapter."""
+"""PDF5 wire membership and immutable running queues. Use the installed SDK for verification."""
 from copy import deepcopy
 from time import monotonic
 from rds_planner.guarded import remembered
@@ -89,6 +89,16 @@ class FleetPlanner(Planner):
                                     fixed=sorted(readonly.intersection(names)))
         return receipt
 
+    # Optional transport hook for a post-ACK frame that straddles dispatch.
+    progress_frame = None
+
+    def plan(self, ack, frozen=None, *, latest=None):
+        job = self._job
+        if (self.progress_frame and frozen and job and job["mode"] == "passive"
+                and job.get("accepted") and "payload" not in job):
+            frozen = self.progress_frame(job, frozen)
+        return super().plan(ack, frozen, latest=latest)
+
     def finish(self, task_id, *, applied):
         job = self._job or {}
         super().finish(task_id, applied=applied)
@@ -118,16 +128,28 @@ class FleetPlanner(Planner):
         self.sync_waiting({n: item for n, item in holds.items() if n in remaining})
 
     def align_frozen(self, data, session):
-        """Accept only consumption of an exact prefix of the admitted NAV queue."""
-        old=self._full_active
+        """Protect the receipt while accounting for live read-only trajectories."""
         job=self._job
         if not job or job['task']!=session['taskId'] or set(session['ids'])!=set(job['ids']):
             raise ValueError('主动冻结名单已变化')
+        advanced, parked = self.check_alignment(self._full_active, data, session["ids"],
+                                                 self._readonly, session["boundaries"])
+        self._readonly.update(parked)
+        # Preserve the preview as a candidate only. SDK rebase and repair
+        # both validate against the newly frozen scene and the original IDs.
+        self._full_active=deepcopy(data)
+        self.diagnostics['alignedAtFreeze']=advanced
+
+    def check_alignment(self, old, data, selected, readonly, boundaries=None):
+        from .admission import arrived
+        from rds_planner.model import same_steps, unpack
         check_data(data,True)
         before={a['robotName']:a for a in old['agents']}
         now={a['robotName']:a for a in data['agents']}
         check_frozen_map(old, data)
-        if (set(now) != set(before)
+        dropped = before.keys() - now.keys()
+        if (now.keys() - before.keys() or not dropped <= readonly
+                or any(not arrived(old, data, before[n]) for n in dropped)
                 or forbidden_key(data['forbiddenArea']) != forbidden_key(old['forbiddenArea'])
                 or data['robotForElevatorFSMMap'] != old['robotForElevatorFSMMap']):
             raise ValueError('冻结时场景或可调范围发生变化')
@@ -137,10 +159,35 @@ class FleetPlanner(Planner):
             q=old['navTaskQueueMap'].get(n,[])
             rest=data['navTaskQueueMap'].get(n,[])
             count=len(q)-len(rest)
-            if (count<0 or q[count:]!=rest or a['groupName']!=origin['groupName']
-                    or a['endPoint']!=origin['endPoint']
-                    or a['startPoint']!=(q[count-1]['endPoint'] if count else origin['startPoint'])
-                    or (n in session['ids'] and [a['startPoint'],a['endPoint']]!=session['boundaries'][n])):
+            if a['groupName']!=origin['groupName'] or a['endPoint']!=origin['endPoint']:
+                raise ValueError(n+' 冻结时分组或业务终点变化')
+            if n in selected:
+                # Float32 rounding is permitted for length only. Check every
+                # task in order, including its identity and dispatch flags.
+                suffix = q[count:] if count >= 0 else []
+                if (count < 0 or not same_steps(tuple(map(unpack, suffix)), tuple(map(unpack, rest)))
+                        or any(a_step[key] != b_step[key]
+                               for a_step, b_step in zip(suffix, rest)
+                               for key in ("taskId", "completed", "dispatched"))
+                        or a['startPoint']!=(q[count-1]['endPoint'] if count else origin['startPoint'])
+                        or (boundaries is not None and
+                            [a['startPoint'], a['endPoint']] != boundaries[n])):
+                    raise ValueError(n+' 冻结起点或未发队列无法按原前缀对齐')
+            elif n in readonly:
+                # No write permission. A fresh, continuous route can replace
+                # old NAV identifiers; the full scene is verified before send.
+                issued = data['runningTaskMap'].get(n, [])
+                if not issued and not rest and a['startPoint'] != a['endPoint']:
+                    raise ValueError(n+' 背景车辆缺少剩余路径')
+                suffix = count>=0 and same_steps(tuple(map(unpack,q[count:])),tuple(map(unpack,rest)))
+                if not suffix:
+                    if not rest or not issued or issued[-1]["endPoint"] != rest[0]["startPoint"]:
+                        raise ValueError(n+" 背景车辆新队列缺少连续的执行段")
+                    count=0
+                boundary=q[count-1]['endPoint'] if count else origin['startPoint']
+                if a['startPoint']!=boundary and not (issued and issued[-1]['endPoint']==a['startPoint']):
+                    raise ValueError(n+' 背景车辆缺少执行边界依据')
+            else:
                 raise ValueError(n+' 冻结起点或未发队列无法按原前缀对齐')
             if count:advanced.append(n)
             if n not in old['robotRunDTOListMap']:
@@ -154,19 +201,20 @@ class FleetPlanner(Planner):
                     raise ValueError(n+' 剩余业务目标已变化')
             if not rest and a['startPoint']==a['endPoint'] and not any(g!=a['endPoint'] for g in goals):
                 parked.add(n)
-        self._readonly.update(parked)
-        if any(data[k] != old[k] for k in ("agents", "navTaskQueueMap", "runningTaskMap",
-                                           "lockedStations", "taskStatusMap")):
-            # The old witness was verified for a different set of time windows.
-            # Let the SDK plan from the frozen data, still within the receipt.
-            job.pop("preview", None)
-        self._full_active=deepcopy(data)
-        self.diagnostics['alignedAtFreeze']=advanced
+        # A new movement can appear before its controller sample. Let the
+        # SDK check the frozen input while a fresh-frame retry is still possible.
+        if any(data["runningTaskMap"].values()):
+            Scene(data, True, None, self.config, self.allow_wait_steps)
+        return advanced, parked
 
     def _scene(self, data, active=False, memory=None):
         # Only this SDK hook is version-specific. A READY frame always stands alone.
         if active and getattr(self, "_full_active", None) is not None:
             data = self._full_active
+        if not active and memory and self._fixed:
+            # Use live occupancy for read-only cars. Unconfirmed queue changes
+            # cannot invalidate the stored route of an unrelated editable car.
+            memory = {n: route for n, route in memory.items() if n not in self._fixed}
         scene = super()._scene(data, active, memory)
         if active:
             from rds_planner.phases import isolate_active

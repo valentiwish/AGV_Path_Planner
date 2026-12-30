@@ -125,6 +125,9 @@ def fixed_repair(scene,ids,deadline):
     """Post-ACK fallback: no scope selection, no writes and no new notice."""
     if not set(ids)<=scene.eligible or monotonic()>=deadline:return None
     if not scene.invalid<=set(ids):return None
+    # An unchanged pair cannot be repaired by any route inside this ACK.
+    if any(a not in ids and b not in ids for _,_,a,b,*_ in scene.conflicts(scene.old)):
+        return None
     if len(ids)>=12 and len(scene.ids)>=41 and not any(scene.front[n] for n in ids):
         from .dense import recover_dense
         plan=recover_dense(scene,ids,min(deadline,monotonic()+.42),{})

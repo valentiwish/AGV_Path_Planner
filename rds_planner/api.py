@@ -145,6 +145,9 @@ class Planner:
         protect(s,propose_active(data,self._holds,self._fixed,self._departures))
         require(underway(s),'新增任务选车需已有运行段或待发队列')
         plan,info=insert(s,start+self.config['budget']/1000-.035)
+        if plan is None:
+            self.diagnostics=dict(mode='active',status='UNVERIFIED',solver=info,
+                failureCode=info.get('failureCode'),reason=info.get('reason'))
         require(plan is not None,info.get('reason','未能确认范围'))
         self._prepared=(deepcopy(data),s.old,plan,deepcopy(info))
         return {k:info[k] for k in ('newIds','mandatory','predicted','solveIds','fixedIds','scopeMs','score')}
@@ -257,7 +260,13 @@ class Planner:
                 self._waits, self._edges = {}, None
             self.diagnostics["status"] = "NO_FRAME"
             return None
-        s = self._snapshot(snapshot, newer=True)
+        try:
+            s = self._snapshot(snapshot, newer=True)
+        except ValueError as exc:
+            if '控制器进度与任务不一致' not in str(exc):raise
+            self.diagnostics.update(status='WAIT_TELEMETRY',failureCode='PROGRESS_NOT_ALIGNED',
+                                    reason=str(exc),version=snapshot.get('version'))
+            return None
         current_map=layout(s.raw)
         if self._layout is None:self._layout=current_map
         event=delta(self._layout,current_map)
@@ -343,7 +352,11 @@ class Planner:
                 self.diagnostics.update(status="DRIFT_DEFERRED")
                 return None
             predicted,info = select(s,rescue=alert,previous=self._previous)
-            if event:info.update(trigger='MAP_CHANGED',mapChange=event)
+            if event:
+                if info.pop('waitReview',None):
+                    predicted=[]
+                    info.update(ids=[],X=0,status='UNCHANGED')
+                info.update(trigger='MAP_CHANGED',mapChange=event)
             if s.isolation:info['isolation']=s.isolation
             if waiting:info['staged']=deepcopy(waiting)
             info.update(predicted=predicted,method="one-shot-v3")
@@ -366,6 +379,10 @@ class Planner:
                 self._previous = None
                 return None
             ids, seed = shortcut or validate(s,predicted,info,deadline-.035)
+            if info.get('waitReview') and not ids:
+                self._previous=None
+                self.diagnostics.update(status='WAIT_REQUIRED')
+                return None
             self._previous = None if seed else dict(ids=predicted,level=info.get("level",0),
                 taskId=None,blockers=info.get("blockers",[]))
             info.update(added=sorted(set(ids)-set(predicted)),removed=sorted(set(predicted)-set(ids)))
@@ -421,14 +438,29 @@ class Planner:
         job.update(before=s.old,seed=candidate,version=snapshot["version"],rechecked=snapshot['version'])
         return dict(taskId=job['task'],robotIds=list(job['ids']))
 
+    def _repair(self,s,ids,end):
+        self.diagnostics['fixedRepair']=True
+        outside=sorted(s.invalid-set(ids))
+        if outside:
+            self.diagnostics.update(failureCode='OUTSIDE_INVALID',outsideIds=outside)
+            raise ValueError('冻结后名单外路径失效，等待下一会话 '+','.join(outside))
+        for t,key,n,m,*_ in s.conflicts(s.old):
+            if n not in ids and m not in ids:
+                self.diagnostics.update(failureCode='OUTSIDE_CONFLICT',outsideIds=[n,m],
+                                        resource=list(key),atSeconds=round(t,3))
+                raise ValueError(f'冻结名单外冲突 {n} / {m}，资源 {key}，预计 {t:.2f} 秒，待新帧重选')
+        return fixed_repair(s,ids,end-.05)
+
     def _solve(self, s, job, end):
         ids = job["ids"]
         if s.active:
             if job.get('preview'):
                 old,plan,info=job['preview']
                 initial=rebase(s,info['solveIds'],(old,plan))
-                require(initial is not None,'新增任务原范围复核失败，禁止在 ACK 后扩大名单')
-                info.update(reusedPreview=True)
+                info.update(reusedPreview=initial is not None)
+                if initial is None:
+                    initial=self._repair(s,info['solveIds'],end)
+                    require(initial is not None,'新增任务原范围复核失败，禁止在 ACK 后扩大名单')
             elif underway(s):
                 initial,info=insert(s,min(end,monotonic()+self.config['budget']/1000)-.035)
             else:
@@ -441,7 +473,7 @@ class Planner:
             initial = rebase(s,ids,(job["before"],job["seed"]))
             if not initial:
                 self.diagnostics["fixedRepair"]=True
-                initial=fixed_repair(s,ids,end-.05)
+                initial=self._repair(s,ids,end)
                 require(initial is not None, "冻结后初解失效，原名单内修复未通过")
                 job.update(before=s.old,seed=initial)
         job["initial"] = initial
@@ -480,6 +512,7 @@ class Planner:
             require(monotonic() < end, "冻结等待用完计算预算")
             p, info = self._solve(s, j, end)
             self.diagnostics["solver"] = info
+            if info.get('failureCode'):self.diagnostics['failureCode']=info['failureCode']
             if active and info.get("incremental") and p:
                 require(s.verify(p, info["solveIds"]), "范围外队列有变化，禁止提交")
             reason = info.get("reason", "全车复核失败")
@@ -499,7 +532,7 @@ class Planner:
                     reused = bool(p)
                     if not p:
                         self.diagnostics["fixedRepair"]=True
-                        p=fixed_repair(now,ids,end-.05)
+                        p=self._repair(now,ids,end)
                     require(p is not None, "提交前原范围修复未通过，本次终止")
                     info.update(retainedInitial=reused,score=score(now,p))
                 info["changed"] = sorted(n for n in ids if p[n] != now.old[n])
@@ -519,6 +552,8 @@ class Planner:
         except (ValueError, TypeError, KeyError, IndexError, OverflowError, AttributeError, OSError) as exc:
             encoded = "[]"
             self.diagnostics["reason"] = str(exc)
+            self.diagnostics.setdefault('failureCode','TIME_LIMIT' if monotonic()>=end else
+                ('FIXED_SCOPE_UNVERIFIED' if self.diagnostics.get('fixedRepair') else 'VALIDATION_FAILED'))
         ms = round((monotonic()-origin)*1000, 2)
         j["payload"] = dict(status="failed" if encoded == "[]" else "success",
                             taskId=j["task"], processingTime=f"{ms}ms", result=encoded)

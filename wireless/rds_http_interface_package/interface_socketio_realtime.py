@@ -202,12 +202,15 @@ class PusherGoRealtimeClient:
                 self._last_error = "subscription_ack rejected or did not match the request"
             self._condition.notify_all()
 
+    def _snapshot_target(self, snapshot=None):
+        return self.snapshot_gate
+
     def _on_snapshot(self, snapshot: Any) -> None:
         with self._condition:
             subscribed = self._connected and self._subscribed
         if not subscribed:
             return
-        gate = self.snapshot_gate
+        gate = self._snapshot_target(snapshot)
         if gate is None:
             return
         try:
@@ -300,7 +303,8 @@ class PusherGoRealtimeClient:
                 "pendingRequestId": self._pending_request_id,
                 "lastError": self._last_error,
             }
-        result["snapshot"] = self.snapshot_gate.status() if self.snapshot_gate is not None else None
+        gate = self._snapshot_target()
+        result["snapshot"] = gate.status() if gate is not None else None
         return result
 
 

@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
+from rds_planner import __version__ as SDK_VERSION
 from active_request import run_preview
 from wireless.rds_http_interface_package.interface_socketio_realtime import PusherGoRealtimeClient
 from wireless.rds_http_interface_package.planner_config import rds_base_url, pusher_go_url
@@ -13,6 +14,14 @@ from .audit import admission, event
 
 
 class Subscriber(PusherGoRealtimeClient):
+    def _snapshot_target(self, snapshot=None):
+        # A WiFi READY envelope identifies its own protocol. The launcher may
+        # have selected optical for a different request in the meantime.
+        data = snapshot.get("data") if isinstance(snapshot, dict) else None
+        if isinstance(data, dict) and "taskStatusMap" in data:
+            return service
+        return self.snapshot_gate
+
     def _on_disconnect(self, reason=None):
         super()._on_disconnect(reason)
         service.disconnected()
@@ -20,14 +29,16 @@ class Subscriber(PusherGoRealtimeClient):
 
 service = Service(dict(rds_url=os.getenv("RDS_BASE_URL") or rds_base_url(),
                        hub_url=os.getenv("PUSHERGO_URL") or pusher_go_url(),
+                       state_file=os.environ.get("RDS_WIFI_STATE_FILE", ".runtime/wifi-session.json"),
                        callbacks_disabled=os.getenv("RDS_CALLBACK_DISABLED")=="1"))
 receiver = Subscriber()
+receiver.snapshot_gate = service
 socket = SimpleNamespace(SOCKETIO_REALTIME=receiver, SNAPSHOT_GATE=service)
-app = FastAPI(title="RDS x Path Planner HTTP Integration", version="2.7.2")
+app = FastAPI(title="RDS x Path Planner HTTP Integration", version=SDK_VERSION)
 
 
 def health():
-    return dict(status="ok", service="path-planner", version="2.7.2",
+    return dict(status="ok", service="path-planner", version=SDK_VERSION,
                 activePlanningReady=True,
                 rdsCallbackConfigured=not service.cfg["callbacks_disabled"],
                 realtimeProcessorConfigured=True, socketRealtime=receiver.status(),

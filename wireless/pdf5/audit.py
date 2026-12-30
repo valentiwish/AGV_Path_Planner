@@ -5,6 +5,7 @@ import logging
 import time
 import traceback
 
+from rds_planner import __version__ as SDK_VERSION
 from wireless.rds_http_interface_package.interface_logging import (
     interface_log, realtime_snapshot_body_log,
 )
@@ -35,7 +36,7 @@ def event(stage, task_id=None, *, error=None, **values):
 def admission(trace, reply):
     try:
         ok = reply.get("status") == "success"
-        trace.mark("WiFi 2.7.2 主动受理", ok=ok, taskId=reply.get("taskId"),
+        trace.mark(f"WiFi {SDK_VERSION} 主动受理", ok=ok, taskId=reply.get("taskId"),
                    robotIds=reply.get("robotIds"), error=reply.get("info"))
         trace.set_result("WAITING_ACK" if ok else "FAILED")
         trace.emit(level=logging.INFO if ok else logging.ERROR)

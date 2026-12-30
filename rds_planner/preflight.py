@@ -26,6 +26,8 @@ def rebase(scene,ids,witness):
 
 def validate(s,predicted,log,end):
     """Try a small cover, its blockers, then larger editable sets within budget."""
+    if log.get('waitReview'):
+        return trim_traffic(s,[],s.old,log,min(end,monotonic()+.045),log['waitReview'])
     base=set(predicted)
     rescue=log.get('rescue') or {}
     incident={n for _,_,a,b,*_ in s.conflicts(s.old) for n in (a,b)} & s.eligible
@@ -127,7 +129,14 @@ def validate(s,predicted,log,end):
                     yield attempt(names,'joint',.18,margin,restart)
 
     for result in trials():
-        if result:return result
+        if result:
+            names,plan=result
+            if not s.active and not s.invalid and not rescue:
+                from .scope_select import traffic_waits
+                waits={n:k for n,k in traffic_waits(s).items() if n not in names}
+                if waits:
+                    return trim_traffic(s,names,plan,log,min(end-.015,monotonic()+.035),waits)
+            return result
         if monotonic()>=end:break
     log['blockers']=sorted(blockers)
     return [],None
@@ -173,3 +182,56 @@ def compact(s,changed,plan,rescue,until):
         smaller={**s.old,**{n:plan[n] for n in best}}
         if s.verify(smaller,best):return best,smaller
     return changed,plan
+
+def trim_traffic(s,ids,plan,log,until,waits):
+    # A waiting queue has no motion before its first departure. Advance it
+    # only when all downstream visits, locks and permanent parking still fit.
+    from .iterate import compatible
+    chosen=list(ids)
+    saved={}
+    table=None
+    for n,k in sorted(waits.items(),key=lambda t:(-t[1],t[0])):
+        if monotonic()>=until:break
+        if n not in s.eligible or n in chosen:continue
+        if table is None:table=occupancy(s,plan)
+        # The trigger counts pending steps, not the minimum time saved.
+        for drop in range(k,0,-1):
+            if monotonic()>=until:break
+            q=plan[n][drop:]
+            log['checked']+=1
+            if not compatible(s,table,n,q):continue
+            trial={**plan,n:q}
+            if s.verify(trial,chosen+[n]):
+                chosen.append(n)
+                saved[n]=drop
+                plan=trial
+                table=None
+                break
+    if saved and not ids:
+        # An issued one-second pause may finish between confirmation and
+        # the ACK. Validate that case as well. Never remove it in the real plan.
+        from copy import copy
+        risk=[]
+        for n in sorted(s.eligible-set(chosen)):
+            if n in getattr(s,'guards',{}) or not plan[n] or len(s.front[n])!=1:continue
+            u,v,_=plan[n][0]
+            if (u!=v and s.front[n][0][:2]==(u,u) and s.locks.get(v) not in (n,None)):
+                risk.append(n)
+        if risk:
+            after=copy(s)
+            after.front={**s.front,**{n:() for n in risk}}
+            after.cache={}
+            for n in risk:
+                if not any(n in c[2:4] for c in after.conflicts(plan)):continue
+                u=s.start[n]
+                if u in s.shafts or sum(d for a,b,d in plan[n] if a==b)+1>s.cfg['maxwait']:
+                    return [],None
+                trial={**plan,n:((u,u,1.),)+plan[n]}
+                if not s.verify(trial,chosen+[n]):return [],None
+                plan=trial
+                chosen.append(n)
+                log.setdefault('expiringWait',[]).append(n)
+            if not after.verify(plan,chosen):return [],None
+    log.update(waitSaved=saved,status='FEASIBLE' if chosen else 'UNCHANGED')
+    if not ids:log['strategy']='提前恢复通行 · 复核剩余等待'
+    return sorted(chosen),plan if chosen else None

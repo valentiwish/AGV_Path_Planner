@@ -11,21 +11,23 @@ from rds_planner.contract import require, name
 from rds_planner.gateway import Gateway, BUSY
 from .audit import event, snapshot as log_snapshot
 from .fleet import FleetPlanner
-from .normalize import normalize
-from .admission import (due_handoff, prepare, realign, matches, queue_evidence,
+from .checkpoint import Checkpoint
+from .normalize import normalize, pending_progress
+from .admission import (due_handoff, prepare, realign, aligned_data, matches, queue_evidence,
                         forbidden_key, same_map, remaining_stops)
 
 BAD_REQUEST = (ValueError, KeyError, TypeError, OverflowError, IndexError, AttributeError)
 
 
-class _YieldToActive(Exception):
-    """The passive scope is still unfrozen and RMS needs the active receipt."""
+class _RetryNextFrame(Exception):
+    """RMS has not frozen this proposal. Drop it and reselect on a fresh frame."""
 
 
 class Service(Gateway):
     def __init__(self, config):
         super().__init__(config)
         self.planner = FleetPlanner(config.get("parameters"), allow_wait_steps=True)
+        self.planner.progress_frame = self._passive_progress
         self.jobs = OrderedDict()
         self.external = set()
         self.before_holds = None
@@ -36,6 +38,8 @@ class Service(Gateway):
         self.confirmed_stops = {}
         self.domain = None
         self.consumer = None
+        self.checkpoint = Checkpoint(config.get("state_file"), self.rds)
+        self.unverified = set()
         self.accepted_frames = 0
         self.frame_received = 0.
         self._active_pending = threading.Event()
@@ -66,6 +70,10 @@ class Service(Gateway):
                 self.jobs.popitem(last=False)
         item = self.jobs[tid]
         item["state"] = state
+        if state == "APPLIED":
+            item.pop("confirmation", None)
+            if self.last.get("taskId") == tid:
+                self.last.update(queueMatched=True, confirmation=None)
         if error is not None:
             item["error"] = str(error)
         event("会话状态", tid, state=state, robotIds=item["robot_ids"], error=error)
@@ -169,60 +177,114 @@ class Service(Gateway):
                 return False
         return True
 
-    def _defer_queue(self):
+    def _queue_diagnostics(self, tid, frame, job, identities):
+        """Explain missing application evidence without changing the verdict."""
+        data = frame["data"]
+        agents = {a["robotName"]: a for a in data["agents"]}
+        details = []
+        for n, route in job["updates"].items():
+            agent = agents.get(n)
+            group, goal = identities.get(n, (None, None))
+            if not agent:
+                reason = "AGENT_MISSING"
+            elif group and group != agent["groupName"]:
+                reason = "GROUP_CHANGED"
+            elif goal and agent["endPoint"] != goal:
+                reason = "GOAL_CHANGED"
+            elif not matches(data, {n: route}):
+                reason = "QUEUE_OR_BOUNDARY_MISMATCH"
+            elif queue_evidence(data, job.get("frozen_nav", {}), {n: route}) is True:
+                reason = "MATCHED_WAITING_BATCH"
+            else:
+                reason = "NO_REPLACEMENT_EVIDENCE"
+            details.append(dict(robot=n, reason=reason, expectedGoal=goal or
+                                (route[0][-1][1] if route[0] else None),
+                                actualGoal=agent and agent["endPoint"],
+                                queued=len(data["navTaskQueueMap"].get(n, [])),
+                                issued=len(data["runningTaskMap"].get(n, [])),
+                                held=sorted(k for k, owner in data["lockedStations"].items()
+                                            if owner == n)))
+        detail = dict(runtimeId=frame["runtimeId"], version=frame["version"], robots=details)
+        item = self.jobs.get(tid)
+        if item is None:
+            return
+        previous = item.get("confirmation", {})
+        item["confirmation"] = detail
+        if self.last.get("taskId") == tid:
+            self.last.update(queueMatched=False, confirmation=detail)
+        if previous.get("robots") != details:
+            event("队列应用待核实", tid, **detail)
+
+    def _defer_queue(self, frame=None):
         # The SDK has one calculation slot. Retain the previous task's context
         # independently until the RMS exposes its queue or supersedes it.
         tid, version, since = self.waiting
         p = self.planner
         job = p._job
-        holds = {**p._holds, **job.get("waiting", {})}
-        self.deferred[tid] = (version, since, job.get("frozen_nav", {}),
-                              job["updates"].copy(), holds, self._job_identities(), job.get("sources"))
+        if frame is not None:
+            self._queue_diagnostics(tid, frame, job, self._job_identities())
+        else:
+            event("未取得更新队列", tid, version=version)
+        self.deferred[tid] = dict(version=version, since=since, job=job,
+                                  holds={**p._holds, **job.get("waiting", {})},
+                                  identities=self._job_identities(),
+                                  predecessor=p._applied_order)
         self.finish_job(False, state="UNCONFIRMED")
 
     def _supersede(self, names):
-        for tid, (_, _, _, updates, _, _, _) in list(self.deferred.items()):
-            for n in names:
-                updates.pop(n, None)
-            if not updates:
+        # An overlapping replacement invalidates evidence for the old batch.
+        for tid, entry in list(self.deferred.items()):
+            if set(names).intersection(entry["job"]["updates"]):
                 del self.deferred[tid]
 
     def _observe_deferred(self, frame):
         p = self.planner
-        visible = {a["robotName"]: (a["groupName"], a["endPoint"]) for a in frame["data"]["agents"]}
-        for tid, (version, since, old, updates, holds, identities, sources) in list(self.deferred.items()):
-            if time.monotonic() - since > 60:
+        data = frame["data"]
+        for tid, entry in list(self.deferred.items()):
+            if time.monotonic() - entry["since"] > 60:
                 del self.deferred[tid]
                 continue
-            if frame["version"] <= version:
+            if frame["version"] <= entry["version"]:
                 continue
-            if not self._same_missions(frame["data"], updates, identities):
-                continue
-            data = frame["data"]
-            verdict = queue_evidence(data, old, updates)
-            full = set(updates) == set(self.jobs.get(tid, {}).get("robot_ids", ()))
-            if verdict is False:
-                if full:
-                    self.record(tid, "NOT_APPLIED")
+            job = entry["job"]
+            updates = job["updates"]
+            identities = entry["identities"]
+            if not self._same_missions(data, updates, identities):
+                self._queue_diagnostics(tid, frame, job, identities)
                 del self.deferred[tid]
                 continue
-            # A later request may cover only part of the fleet. Restore only
-            # observable routes; don't roll back a newer committed mission.
-            seen = {n: item for n, item in updates.items()
-                    if verdict or queue_evidence(data, old, {n: item}) is True}
-            if seen:
-                p._memory.update(seen)
-                if sources is not None:
-                    self._remember_stops(seen, sources)
-                self.identities.update({n: visible[n] for n in seen})
-                p.sync_waiting({**{n:v for n,v in p._holds.items() if n not in seen},
-                                **{n:holds[n] for n in seen if n in holds}})
-                if full and verdict:
-                    self.record(tid, "APPLIED")
-                for n in seen:
-                    del updates[n]
-                if not updates:
-                    del self.deferred[tid]
+            verdict = queue_evidence(data, job.get("frozen_nav", {}), updates)
+            if verdict is None:
+                self._queue_diagnostics(tid, frame, job, identities)
+                continue
+            del self.deferred[tid]
+            if not verdict:
+                self.record(tid, "NOT_APPLIED")
+                continue
+
+            # Preserve SDK commit bookkeeping only if no later plan was applied.
+            # Never roll the fleet's ordering hints back over a newer commit.
+            background = {n: item for n, item in job.get("background", {}).items()
+                          if matches(data, {n: item}) and
+                          self._same_missions(data, {n}, identities)}
+            if entry["predecessor"] == p._applied_order:
+                p._job = dict(job, background=background)
+                try:
+                    p.finish(tid, applied=True)
+                finally:
+                    p._job = None
+            else:
+                background = {n: item for n, item in background.items() if n not in p._memory}
+                p._memory.update({**background, **updates})
+            seen = updates.keys() | background.keys()
+            if "sources" in job:
+                self._remember_stops(seen, job["sources"])
+            self.identities.update({n: identities[n] for n in seen if n in identities})
+            holds = entry["holds"]
+            p.sync_waiting({**{n: v for n, v in p._holds.items() if n not in updates},
+                            **{n: holds[n] for n in updates if n in holds}})
+            self.record(tid, "APPLIED")
+            self.checkpoint.save(self, data)
 
     def reconcile(self, f):
         tid, version, since = self.waiting
@@ -231,7 +293,7 @@ class Service(Gateway):
         job = self.planner._job
         data = f["data"]
         if not self._same_missions(data, job["updates"], self._job_identities()):
-            self._defer_queue()
+            self._defer_queue(f)
             return True
         verdict = queue_evidence(data, job.get("frozen_nav", {}), job["updates"])
         if verdict is None and job.get("handoff") and len(job["updates"]) == 1:
@@ -243,11 +305,13 @@ class Service(Gateway):
                     len(data["navTaskQueueMap"].get(n, [])) < len(path)):
                 verdict = True
         if verdict is None:
-            if time.monotonic()-since > 60 or matches(data, job["updates"]):
-                self._defer_queue()
-                return True
-            return False
+            # A stored response does not prove replacement. Quarantine only
+            # the unconfirmed robots and keep processing this READY frame.
+            self._defer_queue(f)
+            return True
         self.finish_job(verdict)
+        if verdict:
+            self.checkpoint.save(self, data)
         self.last = dict(self.last, queueMatched=verdict, oldQueueDispatched=not verdict)
         return True
 
@@ -266,6 +330,21 @@ class Service(Gateway):
             p.reset()
             self.manifests.clear()
             self.protection = None
+
+    def _progress_frame(self, received, generation, until, version=-1):
+        """Wait only inside the current phase budget. Never cross a stream reset."""
+        with self.cv:
+            while generation == self.stream_generation and not self.stop.is_set():
+                frame = self.frame
+                if (frame and frame["version"] > version and self.frame_received >= received
+                        and frame["validUntil"] > time.time() * 1000
+                        and not any(pending_progress(frame["data"]))):
+                    return frame
+                remaining = until - time.monotonic()
+                if remaining <= 0:
+                    break
+                self.cv.wait(remaining)
+        return None
 
     def active(self, body, received_at=None):
         # run_preview serializes active requests. Do not treat a monitor
@@ -291,6 +370,8 @@ class Service(Gateway):
         p = self.planner
         try:
             self.reset_domain()
+            if not p._job:
+                self.checkpoint.restore(self, data)
             if self.waiting:
                 with self.cv:
                     frame = self.frame
@@ -301,8 +382,20 @@ class Service(Gateway):
                 if (self.waiting and self._same_missions(data, p._job["updates"], self._job_identities())
                         and queue_evidence(data, p._job.get("frozen_nav", {}), p._job["updates"]) is True):
                     self.finish_job(True)
+                self.checkpoint.save(self, data)
             if p._job and not self.waiting:
                 return dict(status="failed", info="已有规划会话")
+            missing = list(pending_progress(data))
+            if missing:
+                event("主动受理等待执行进度", robotIds=missing)
+                frame = self._progress_frame(received, request_generation, deadline - .8)
+                require(frame is not None, "未取得与执行段一致的控制器进度 " + ",".join(missing))
+                selected = set(ids) - fixed
+                aligned = aligned_data(data, selected, frame["data"])
+                p.check_alignment(data, aligned, selected, fixed)
+                data = aligned
+                fixed = fixed & {a["robotName"] for a in data["agents"]}
+                event("主动受理进度复核通过", version=frame["version"], robotIds=missing)
             previous = self.before_holds if self.waiting and self.before_holds is not None else p._holds
             handoff = due_handoff(data, ids, previous)
             if handoff:
@@ -408,10 +501,21 @@ class Service(Gateway):
                       runtimeId=self.runtime, frameVersion=frame["version"] if frame else None)
                 if frame:
                     _header(frame)
-                    realign(p, frame)
+                    try:
+                        realign(p, frame)
+                    except ValueError as exc:
+                        # A dispatch can precede controller feedback by multiple frames.
+                        event("冻结镜像待复核", ack["taskId"], version=frame["version"], error=exc)
+                        retry = self._progress_frame(job["received"], job["generation"],
+                                                     job["ack_at"] + 1.8, frame["version"])
+                        if not retry or retry["runtimeId"] != frame["runtimeId"]:
+                            raise
+                        _header(retry)
+                        realign(p, retry)
+                        event("冻结镜像复核通过", ack["taskId"], version=retry["version"])
                 job["frozen_nav"] = p._full_active["navTaskQueueMap"]
                 stage = "主动规划"
-                # SDK 2.7.2 uses job.start for both solve and final validation.
+                # The SDK uses job.start for both solve and final validation.
                 # Keep the original timestamp for lifecycle and end-to-end logging.
                 job["start"] = time.monotonic()
                 result = p.plan(ack)
@@ -437,11 +541,11 @@ class Service(Gateway):
         self._start_sent = self._start_busy = False
         try:
             super().passive(frame)
-        except _YieldToActive:
-            # No successful ACK. The next fresh snapshot must recheck the
-            # scope after the active request changes the scheduling boundary.
-            event("未冻结的被动通知让出会话", self.planner._job["task"], version=frame["version"])
-            self.planner.finish(self.planner._job["task"], applied=False)
+        except _RetryNextFrame as reason:
+            job = self.planner._job
+            event(str(reason), job["task"], version=self.version, selectedVersion=job["version"],
+                  robotIds=job["ids"])
+            self.planner.finish(job["task"], applied=False)
             self.phase = "RETRY_NEXT_FRAME"
         finally:
             event("被动复核", runtimeId=frame["runtimeId"], version=frame["version"],
@@ -466,7 +570,10 @@ class Service(Gateway):
                     latest = self.latest()
                     if latest["version"] > job["version"]:
                         job["start"] = time.monotonic()
-                        require(self.planner.recheck_scope(latest), "重试前原调整范围不再成立")
+                        if not self.planner.recheck_scope(latest):
+                            # Explicit non-acceptance only. Keep the same task ID
+                            # for uncertain deliveries and for valid retries.
+                            raise _RetryNextFrame("被动通知未受理且原范围已变化，等待新帧重选")
             try:
                 reply = self._send_once(endpoint, body)
                 require(reply["taskId"] == body["taskId"], "被动 ACK 任务编号不匹配")
@@ -485,7 +592,7 @@ class Service(Gateway):
             raise ValueError("调度回调已禁用")
         if endpoint == "startPathPlanning":
             if not self._start_sent and self._active_pending.is_set():
-                raise _YieldToActive
+                raise _RetryNextFrame("未冻结的被动通知让出会话")
             self._start_sent = True
         tid = body["taskId"]
         event("发送调度请求", tid, endpoint=endpoint, status=body.get("status"),
@@ -518,7 +625,7 @@ class Service(Gateway):
                 # Keep the same task ID. Only a second explicit busy
                 # permits handoff; never infer rejection from a transport error.
                 if reply["status"] == "busy" and self._start_busy and self._active_pending.is_set():
-                    raise _YieldToActive
+                    raise _RetryNextFrame("未冻结的被动通知让出会话")
                 self._start_busy = reply["status"] == "busy"
         if endpoint == "startPathPlanning" and reply.get("taskId")==body["taskId"] and (
                 reply.get("status") in ("accepted", "duplicate")):
@@ -533,12 +640,24 @@ class Service(Gateway):
                 job["start"] = time.monotonic()
         return reply
 
+    def _passive_progress(self, job, frame):
+        # The gateway already waited for a newer version. Only spend the
+        # remainder of that same window if controller feedback is delayed.
+        if not any(pending_progress(frame["data"])):
+            return frame
+        newer = self._progress_frame(0., job["ack_generation"], job["start"] + 1.65,
+                                     frame["version"])
+        return newer or frame
+
     def latest(self):
         f = super().latest()
         job = self.planner._job
         if job and job.get("ack_generation", self.stream_generation) != self.stream_generation:
             raise ValueError("ACK 后实时流已中断")
         if job and job["mode"] == "passive":
+            if job.get("accepted") and "ack_generation" in job:
+                f = self._passive_progress(job, f)
+                require(job["ack_generation"] == self.stream_generation, "ACK 后实时流已中断")
             job["frozen_nav"] = f["data"]["navTaskQueueMap"]
         return f
 
@@ -551,7 +670,9 @@ class Service(Gateway):
         reason = (p.diagnostics.get("reason") or "规划未返回路径") if failed else None
         event("规划结果", tid, mode=p._job["mode"], robotIds=p._job["ids"],
               status=result["status"], processingTime=result["processingTime"],
-              failureCode=p.diagnostics.get("failureCode"), error=reason)
+              failureCode=p.diagnostics.get("failureCode"), error=reason,
+              outsideIds=p.diagnostics.get("outsideIds"), resource=p.diagnostics.get("resource"),
+              atSeconds=p.diagnostics.get("atSeconds"))
         if failed and tid in self.jobs:
             self.jobs[tid]["error"] = reason
         failure = self._initial_failure(p._job) if failed else None
@@ -645,6 +766,7 @@ class Service(Gateway):
                     _header(f)
                     if self.waiting and not self.reconcile(f):
                         continue
+                    self.checkpoint.restore(self, f["data"])
                     self._observe_deferred(f)
                     if self.restart:
                         try:
@@ -663,7 +785,17 @@ class Service(Gateway):
                         continue
                     if p._runtime==f["runtimeId"] and f["version"]<=p._version:
                         continue
-                    p.enable_staging({}, ext)
+                    for deferred in self.deferred.values():
+                        ext.update(deferred["job"]["updates"])
+                    # Realtime does not include priority or the remaining business
+                    # stops. Retain unknown routes as obstacles until verified.
+                    unknown = {a["robotName"] for a in f["data"]["agents"]
+                               if a["robotName"] not in p._memory and
+                               f["data"]["navTaskQueueMap"].get(a["robotName"])} - ext
+                    if unknown != self.unverified:
+                        event("待主动报文核实的只读车辆", robotIds=sorted(unknown))
+                        self.unverified = unknown
+                    p.enable_staging({}, ext | unknown)
                     self.passive(f)
                 except Exception as exc:
                     event("实时监测异常", runtimeId=self.runtime, version=self.version, error=exc)

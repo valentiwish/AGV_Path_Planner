@@ -28,7 +28,15 @@ def select(s,rescue=None,previous=None):
         required.update(n for group in rescue['cycles'] for n in group if n in s.eligible)
         for n in rescue['stuck']:
             required.update({n,rescue['edges'][n]} & s.eligible)
-    if not pairs and not required:return [],log
+    if not pairs and not required:
+        # Revisit only leading, still unissued traffic waits. Avoid staging,
+        # repeated business stops, immutable cars and existing safety holds.
+        waits=traffic_waits(s)
+        if waits:
+            ids=sorted(waits)
+            log.update(status='PREDICTED',ids=ids,X=len(ids),waitReview=waits,level=0)
+            return ids,log
+        return [],log
     if frozenset() in pairs:
         log.update(status='BLOCKED',reason='冲突涉及不可调整的车辆，等待下一帧')
         return [],log
@@ -77,3 +85,17 @@ def select(s,rescue=None,previous=None):
     ids=sorted(chosen)
     log.update(ids=ids,X=len(ids),level=level,status='PREDICTED',minimal=len(ids)==lower)
     return ids,log
+
+WAIT_REVIEW_STEPS = 2  # Consecutive queued one-second steps, excluding issued commands.
+
+def traffic_waits(s):
+    waits={}
+    if not s.active:
+        for n in sorted(s.eligible):
+            if (n in getattr(s,'guards',{}) or n in s.park_only or n in s.lifts
+                    or s.targets[n]!=(s.ag[n]['endPoint'],)):continue
+            steps=s.old[n]
+            count=next((j for j,(u,v,d) in enumerate(steps) if u!=v),0)
+            if count>=WAIT_REVIEW_STEPS and all(t==(s.start[n],s.start[n],1.) for t in steps[:count]):
+                waits[n]=count
+    return waits

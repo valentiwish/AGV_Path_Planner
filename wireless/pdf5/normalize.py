@@ -53,39 +53,78 @@ def running_view(data):
         queued = {t["taskId"] for t in data["navTaskQueueMap"].get(n, [])}
         issued = [t for t in run if t["taskId"] not in queued or t["dispatched"]
                   or flags.get(t["taskId"]) == 2]
-        cut = max((i + 1 for i, t in enumerate(issued)
-                   if t["completed"] or flags.get(t["taskId"]) == 4), default=0)
-        require(not any(flags.get(t["taskId"]) in (1, 2, 3) for t in issued[:cut]),
+        # Individual completion is explicit. A report for a later task
+        # alone may cover earlier ones only under the SDK's prefix rules.
+        done = [t["completed"] or flags.get(t["taskId"]) == 4 for t in issued]
+        cut = max((i + 1 for i, complete in enumerate(done) if complete), default=0)
+        prefix = issued[:cut]
+        require(not any(flags.get(t["taskId"]) in (1, 2, 3) for t in prefix),
                 n + " 执行与完成状态矛盾")
+        if not all(done[:cut]):
+            last = prefix[-1]
+            dest = last["endPoint"]
+            rest = issued[cut:]
+            boundary = (rest[0]["startPoint"] if rest else
+                        next((a["startPoint"] for a in data["agents"] if a["robotName"] == n),
+                             None))
+            # A car may leave agents with its last controller sample still
+            # visible. Its NAV head or the confirmed locked arrival anchors it.
+            if boundary is None:
+                queue = data["navTaskQueueMap"].get(n, [])
+                boundary = queue[0]["startPoint"] if queue else dest
+            require(not data["robotForElevatorFSMMap"].get(n)
+                    and flags.get(last["taskId"]) == 4
+                    and pkg.get("target_name") == dest and pkg.get("distance") == 0
+                    and data["lockedStations"].get(dest) == n and boundary == dest
+                    and len({t["taskId"] for t in run}) == len(run)
+                    and run[:cut] == prefix
+                    and all(t["taskId"] not in queued and flags.get(t["taskId"]) in (None, 4)
+                            for t in prefix)
+                    and all(l["endPoint"] == r["startPoint"] for l, r in zip(prefix, prefix[1:])),
+                    n + " 已发前缀缺少连续完成依据，等待下一帧")
         issued = issued[cut:]
         data["runningTaskMap"][n] = issued
         if not issued or data["robotForElevatorFSMMap"].get(n):
             continue
+        # RDS can leave both wire flags false even for a controller-confirmed
+        # motion. Only the private view is annotated for application evidence.
+        for step in issued:
+            if (step["taskId"] not in queued and flags.get(step["taskId"]) in (1, 2, 3)
+                    and step["startPoint"] != step["endPoint"]):
+                step["dispatched"] = True
         first = issued[0]
         a, b, length = first["startPoint"], first["endPoint"], first["totalCurveLength"]
         if a == b or not length:
             continue
         target, distance = pkg.get("target_name"), pkg.get("distance")
-        locked = all(data["lockedStations"].get(t[k]) == n for t in issued
-                     for k in ("startPoint", "endPoint"))
-        if not pkg and locked:
-            # Missing controller sample: account for the entire issued prefix
-            # from time zero only if all endpoints are still physically locked.
-            pkg = {}
-            data["taskStatusMap"][n] = {"task_status_package": pkg}
-            pkg.update(source_name=a, target_name=b, percentage=0, distance=length,
-                       task_status_list=[dict(task_id=first["taskId"], status=1, type=3)])
-        elif (target == a and distance == 0 and rows and all(r["status"] == 4 for r in rows)
-              and locked):
-            # Between two controller reports, the full issued segment is still ahead.
-            # This projection is private. No task identifier or physical lock is created.
-            pkg.update(source_name=a, target_name=b, percentage=0, distance=length,
-                       task_status_list=rows[-1:] + [dict(task_id=first["taskId"], status=1, type=3)])
-        elif (pkg.get("source_name"), target) == (a, b):
+        # Do not infer controller status from locks or an idle sample.
+        # An unmatched current command is handled as WAIT_TELEMETRY by SDK.
+        if (pkg.get("source_name"), target) == (a, b):
             pct = pkg.get("percentage")
-            if (pct is None or type(pct) in (int, float) and not 0 <= pct <= 100) and (
-                    type(distance) in (int,float) and 0 <= distance <= length):
-                pkg["percentage"] = 100 * ((length-distance)/length)
+            # The controller reports a fraction on site. The SDK consumes
+            # percent. Prefer distance on the identified current movement,
+            # as in execution_profile; never rescale unrelated telemetry.
+            if flags.get(first["taskId"]) in (1, 2, 3):
+                if type(distance) in (int, float) and 0 <= distance <= length:
+                    pkg["percentage"] = 100 * (1 - distance / length)
+                elif type(pct) in (int, float) and 0 <= pct <= 1:
+                    pkg["percentage"] = 100 * pct
+
+
+def pending_progress(data):
+    """Moving fronts whose controller sample has not caught up with dispatch."""
+    for n, steps in data["runningTaskMap"].items():
+        if not steps or data["robotForElevatorFSMMap"].get(n):
+            continue
+        step = steps[0]
+        a, b = step["startPoint"], step["endPoint"]
+        if a == b or not step["totalCurveLength"]:
+            continue
+        pkg = (data["taskStatusMap"].get(n) or {}).get("task_status_package") or {}
+        flags = {t["task_id"]: t["status"] for t in pkg.get("task_status_list") or []}
+        if ((pkg.get("source_name"), pkg.get("target_name")) != (a, b)
+                or flags.get(step["taskId"]) not in (1, 2, 3) or pkg.get("percentage") is None):
+            yield n
 
 
 def remove_issued_overlap(data):

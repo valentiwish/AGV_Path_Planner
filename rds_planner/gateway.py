@@ -81,7 +81,7 @@ class Gateway:
         return None
 
     def health(self):
-        return dict(service="path-planner",version="2.7.2",phase=self.phase,
+        return dict(service="path-planner",version="2.7.4",phase=self.phase,
                     subscribed=self.subscribed,frameVersion=self.version,
                     lastError=self.error,last=self.last,precheck=self.check,retryCount=self.retry_count)
 
@@ -185,6 +185,8 @@ class Gateway:
         if diag["mode"]=="passive":
             self.last.update(fixedRepair=bool(diag.get("fixedRepair")),
                              baseVersion=self.check.get("baseVersion"),checkVersion=self.check.get("checkVersion"))
+        self.last.update(failureCode=diag.get('failureCode'),reason=diag.get('reason'),
+                         outsideIds=diag.get('outsideIds'),resource=diag.get('resource'))
         self.error = diag.get("reason","")
         log.info("callback stored %s",self.last)
         if result["status"]=="success":
@@ -218,13 +220,22 @@ class Gateway:
                 matched = False
                 break
         if not matched:
+            detail=dict(robot=n,version=f['version'],expectedGoal=path[-1][1],
+                actualGoal=a and a['endPoint'],queued=len(d['navTaskQueueMap'].get(n,[])),
+                issued=len(d['runningTaskMap'].get(n,[])),
+                held=sorted(v for v,owner in d['lockedStations'].items() if owner==n),
+                reason='AGENT_MISSING' if not a else
+                       'GOAL_CHANGED' if a['endPoint']!=path[-1][1] else 'QUEUE_OR_BOUNDARY_MISMATCH')
+            if self.last.get('confirmation',{}).get('reason')!=detail['reason']:
+                log.warning('queue unconfirmed %s %s',tid,detail)
+            self.last.update(queueMatched=False,confirmation=detail)
             if time.monotonic()-since>60:
                 self.abort(ValueError("60 秒内未观察到一致的队列，请核对应用状态"))
             return False
         self.planner.finish(tid,applied=True)
         self.waiting = None
         self.phase = "IDLE"
-        self.last = dict(self.last,queueMatched=True)
+        self.last = dict(self.last,queueMatched=True,confirmation=None)
         return True
 
     def receive(self, f):
