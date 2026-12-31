@@ -4,10 +4,31 @@ from copy import deepcopy
 import json
 from rds_planner import prepare_dispatch
 from rds_planner.contract import require
-from rds_planner.shared_goal import stage_resources
+from rds_planner.shared_goal import stage_resources, stage_passages, stage_starts, stage_blocked
 from rds_planner.guarded import tail
 from rds_planner.model import same_steps, unpack
 
+
+def observe_passages(data, holds):
+    # Only a confirmed visit followed by a departure can clear a passage.
+    for item in holds.values():
+        gate = item.get("passage")
+        if not gate:
+            continue
+        owner = item["owner"]
+        if data["lockedStations"].get(gate) != owner:
+            continue
+        # A look-ahead lock alone is not evidence of a crossing.
+        pkg = (data["taskStatusMap"].get(owner) or {}).get("task_status_package") or {}
+        flags = {r["task_id"]: r["status"] for r in pkg.get("task_status_list") or []}
+        if (pkg.get("target_name") == gate and pkg.get("percentage") == 1
+                and 4 in flags.values()):
+            item["visitedGate"] = True
+        for step in data["runningTaskMap"].get(owner, []):
+            if (step["startPoint"] == gate == pkg.get("source_name")
+                    and step["endPoint"] == pkg.get("target_name") != gate
+                    and flags.get(step["taskId"]) == 2 and (pkg.get("percentage") or 0) > 0):
+                item["visitedGate"] = True
 
 
 def due_handoff(data, ids, known):
@@ -20,7 +41,16 @@ def due_handoff(data, ids, known):
         if not item or data["runningTaskMap"].get(n) or data["robotForElevatorFSMMap"].get(n):
             continue
         bay, goal = item["node"], item["goal"]
-        if (cars[n]["startPoint"] != bay or locks.get(bay) != n or cars[n]["endPoint"] != goal
+        if item.get("passage"):
+            gate, owner = item["passage"], item["owner"]
+            remaining = (data["runningTaskMap"].get(owner, []) +
+                         data["navTaskQueueMap"].get(owner, []))
+            if (not item.get("visitedGate") or gate in locks or owner not in cars
+                    or cars[owner]["endPoint"] == gate or cars[owner]["startPoint"] == gate
+                    or any(step["endPoint"] in (goal, gate) for step in remaining)):
+                continue
+        allowed = (None, n) if item.get("startWait") else (n,)
+        if (cars[n]["startPoint"] != bay or locks.get(bay) not in allowed or cars[n]["endPoint"] != goal
                 or goal in locks or goal in data["forbiddenArea"]["forbiddenPoints"]
                 or not tail(item) or not same_steps(tuple(map(unpack, data["navTaskQueueMap"].get(n, []))),
                                                     tail(item))):
@@ -34,11 +64,26 @@ def due_handoff(data, ids, known):
     return due[0] if len(due) == 1 else None
 
 
-def _active_stops(data, agent, seq, confirmed, memory):
+def _active_stops(data, agent, seq, confirmed, memory, *, ongoing):
     """Only advance a repeated waybill along its confirmed route suffix."""
     n = agent["robotName"]
     queue = data["navTaskQueueMap"].get(n, [])
-    if not seq or n not in memory or not matches(data, {n: memory[n]}):
+    if not seq:
+        return seq
+    identity = (agent["groupName"], agent["endPoint"], tuple(seq))
+    if n not in memory or not matches(data, {n: memory[n]}):
+        # A passive replacement or restart can invalidate the cached suffix.
+        # For an existing two-stop leg the wire still carries its old origin.
+        # Never discard a visit still present in NAV, or truncate a new job.
+        if (len(seq) == 2 and seq[1] == agent["endPoint"] and seq[0] != seq[1]
+                and queue and queue[0]["startPoint"] == agent["startPoint"]
+                and queue[-1]["endPoint"] == seq[1] and seq[0] != agent["startPoint"]
+                and all(step["endPoint"] != seq[0] for step in queue)
+                and all(x["endPoint"] == y["startPoint"] for x, y in zip(queue, queue[1:]))
+                and (confirmed.get(n) == identity or
+                     (ongoing and n not in confirmed and (data["runningTaskMap"].get(n)
+                      or data["lockedStations"].get(agent["startPoint"]) == n)))):
+            return [seq[1]]
         return seq
     path, goals, _ = memory[n]
     if not queue:
@@ -46,7 +91,7 @@ def _active_stops(data, agent, seq, confirmed, memory):
         running = data["runningTaskMap"].get(n, [])
         if not running or not same_steps(path[-1:], (unpack(running[-1]),)):
             return seq
-    if confirmed.get(n) != (agent["groupName"], agent["endPoint"], tuple(seq)):
+    if confirmed.get(n) != identity:
         return seq
     for _, end, _ in path[:len(path)-len(queue)]:
         if goals and end == goals[0] and (len(goals) > 1 or not queue):
@@ -68,15 +113,16 @@ def prepare(data, ids, external, known, confirmed, memory):
     for n, meta in data["robotRunDTOListMap"].items():
         goal = agents[n]["endPoint"]
         seq = [v for v in meta["stationList"] if v]
+        ongoing = bool(seq and seq[-1] != goal and goal in seq)
         if goal in seq:
             seq = seq[:len(seq)-seq[::-1].index(goal)]
         sources[n] = (agents[n]["groupName"], goal, tuple(seq))
         if n not in fixed and n not in known:
-            seq = _active_stops(data, agents[n], seq, confirmed, memory)
+            seq = _active_stops(data, agents[n], seq, confirmed, memory, ongoing=ongoing)
         meta["stationList"] = seq
     goals = [a["endPoint"] for a in data["agents"]]
     changes = {}
-    if holds or len(set(goals)) != len(goals):
+    if len(set(goals)) != len(goals) or any(n in ids for n in holds):
         # Do not manufacture dispatch metadata for unrelated, read-only vehicles.
         requested = set(ids)
         active = dict(data, agents=[a for a in data["agents"] if a["robotName"] in requested])
@@ -90,6 +136,25 @@ def prepare(data, ids, external, known, confirmed, memory):
         changes.update(stage_resources(data, {**holds, **changes}, fixed))
     require(set(changes) <= set(ids) - fixed, "不能改写固定车辆")
     return data, holds, changes, sources
+
+
+def live_stages(data, fixed, known, raw_meta):
+    # Later waybill stops are hints for candidate selection, never a release.
+    departures = {}
+    for a in data["agents"]:
+        n, goal = a["robotName"], a["endPoint"]
+        meta = raw_meta.get(n)
+        if not isinstance(meta, dict):
+            continue
+        stops = meta.get("stationList")
+        if (isinstance(stops, list) and stops.count(goal) == 1 and stops[-1] != goal):
+            next_stop = stops[stops.index(goal) + 1]
+            if isinstance(next_stop, str) and next_stop:
+                departures[n] = next_stop
+    changes = stage_starts(data, known, fixed)
+    changes.update(stage_passages(data, {**known, **changes}, fixed, departures))
+    changes.update(stage_blocked(data, {**known, **changes}, fixed, departures))
+    return changes, departures
 
 
 def forbidden_key(area):
@@ -197,6 +262,9 @@ def aligned_data(before, selected, fresh):
     require(forbidden_key(before["forbiddenArea"]) == forbidden_key(fresh["forbiddenArea"]),
             "冻结时禁行约束已变化")
     check_frozen_map(before, fresh)
+    for n in before_names:
+        require(before["robotForElevatorFSMMap"].get(n, 0) == fresh["robotForElevatorFSMMap"].get(n, 0),
+                "冻结时乘梯状态变化")
     for key in ("navTaskQueueMap", "runningTaskMap", "taskStatusMap"):
         aligned[key] = dict(before[key])
     for old in before["agents"]:
@@ -215,8 +283,6 @@ def aligned_data(before, selected, fresh):
                     "冻结时缺少运行车辆 "+n)
             aligned["agents"].append(old)
             continue
-        require(before["robotForElevatorFSMMap"].get(n, 0) ==
-                fresh["robotForElevatorFSMMap"].get(n, 0), "冻结时乘梯状态变化")
         aligned["agents"].append(a)
         rest = fresh["navTaskQueueMap"].get(n, [])
         for key in ("navTaskQueueMap", "runningTaskMap", "taskStatusMap"):

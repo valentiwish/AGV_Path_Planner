@@ -81,7 +81,7 @@ class Gateway:
         return None
 
     def health(self):
-        return dict(service="path-planner",version="2.7.4",phase=self.phase,
+        return dict(service="path-planner",version="2.7.7",phase=self.phase,
                     subscribed=self.subscribed,frameVersion=self.version,
                     lastError=self.error,last=self.last,precheck=self.check,retryCount=self.retry_count)
 

@@ -1,5 +1,7 @@
 """HTTP / Socket.IO bindings for the existing dual-mode launcher."""
+import asyncio
 import os
+import threading
 from types import SimpleNamespace
 from fastapi import FastAPI, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
@@ -46,14 +48,41 @@ def health():
 
 
 def validate_active_data(data):
-    # Semantic normalization and validation take place once in the serialized worker.
+    # Full normalization runs in prepare_active before serialized admission.
     if not isinstance(data,dict) or not isinstance(data.get("agents"),list):
         raise ContractError("主动规划缺少 agents")
 
 
-async def accept_active_request(payload, trace, received_at, *, validated=False):
+async def accept_active_request(payload, trace, received_at, *, validated=False, request=None):
+    cancel = threading.Event()
+
+    async def admit():
+        # Long telemetry waits must not consume the HTTP pool used by ACK and health.
+        prepared = await asyncio.to_thread(service.prepare_active, payload, received_at, cancel)
+        return await run_preview(prepared) if callable(prepared) else prepared
+
+    worker = asyncio.create_task(admit())
     try:
-        reply = await run_preview(service.active, payload, received_at)
+        while request is not None:
+            done, _ = await asyncio.wait({worker}, timeout=.15)
+            # A quick admission can finish in the same poll as a disconnect.
+            if await request.is_disconnected():
+                cancel.set()
+                await run_in_threadpool(service.cancel_admission, cancel)
+                if not worker.done():
+                    worker.cancel()
+                break
+            if done:
+                break
+        if cancel.is_set():
+            await asyncio.gather(worker, return_exceptions=True)
+            reply = dict(status="failed", info="CANCELLED 主动请求已撤销")
+        else:
+            reply = await worker
+    except asyncio.CancelledError:
+        cancel.set()
+        await run_in_threadpool(service.cancel_admission, cancel)
+        raise
     except Exception as exc:
         event("主动受理异常", request_id=trace.request_id, error=exc)
         raise

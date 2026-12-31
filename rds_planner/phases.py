@@ -128,9 +128,9 @@ def isolate_active(s):
     s.invalid.difference_update(group)
     return group
 
-def structural(s,stage_issue=None):
+def structural(s,stage_issue=None,*,forced=None):
     if s.isolated:return None
-    blocked={}
+    blocked=dict(forced or {})
     if stage_issue:
         names={n for group in stage_issue.get('goals',{}).values() for n in group}
         if not names:return stage_issue
@@ -267,3 +267,42 @@ def defer(s,alert,until):
         return False
     return all(r[0]=='station' and all(s.ag[n]['endPoint']!=r[1] for n in (a,b))
                and (waiting(a) or waiting(b)) for t,r,a,b,*_ in conflicts)
+
+def isolate_external_queue(s,fixed):
+    """A read-only old queue cannot be rerouted around another vehicle's live lock."""
+    fixed=set(fixed)&set(s.ids)
+    if s.isolated or not fixed:return
+    blocked={}
+    # Only a real, current lock that is also an indefinite external claim.
+    held={k[1]:m for k,a,b,m in s.static if k[0]=='station' and a==0 and b==float('inf')
+          and s.locks.get(k[1])==m and (m not in s.ag or m in fixed)}
+    for n in sorted(fixed):
+        if not s.old[n] or n in s.lifts or n in getattr(s,'guards',{}):continue
+        if any(held.get(v,n)!=n for v in [s.start[n],*(u for u,v,d in s.front[n])]):continue
+        for _,v,_ in s.old[n]:
+            if held.get(v,n)!=n:
+                blocked[n]=problem('WAIT_RELEASE','范围外既有队列等待实际持锁车辆释放',
+                                   robot=n,holder=held[v],point=v)
+                break
+    if not blocked:return
+    from copy import copy
+    trial=copy(s)
+    trial.static=list(s.static)
+    trial.invalid=set()
+    trial.eligible=set()
+    structural(trial,forced=blocked)
+    # Keep the complete current prefix and its indefinite stop. Reject any
+    # already-issued conflict. Do not create new dependencies on the held tail.
+    if any(row[0]<=0 and set(row[2:4])&set(blocked) for row in s.conflicts(s.old)):return
+    claims=list(s.static)
+    for k,a,b,n in trial.static[len(s.static):]:
+        if any(k==other and m!=n and a<right+s.cfg['gap'] and left<b+s.cfg['gap']
+               for other,left,right,m in claims):return
+        claims.append((k,a,b,n))
+    s.static=trial.static
+    s.isolated=trial.isolated
+    s.isolation=trial.isolation
+    s.deferred_resources=trial.deferred_resources
+    s.external_tail=trial.deferred_resources
+    s.eligible.difference_update(s.isolated)
+    s.invalid.difference_update(s.isolated)

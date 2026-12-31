@@ -195,6 +195,12 @@ def stage(data,hold,stops,preferred=None):
     deadline=monotonic()+.35
     scene=Scene(data,True)
     permanent=fixed_approach_owners(scene)
+    neighbours=defaultdict(set)
+    for (group,a),row in scene.graph.items():
+        for b in row:
+            if a!=b and a not in scene.banned and b not in scene.banned and (a,b) not in scene.closed:
+                neighbours[group,a].add(b)
+                neighbours[group,b].add(a)
     reserved=set(scene.start.values()) | set(scene.locks)
     reserved.update(t for goals in scene.targets.values() for t in goals)
     reserved.update(scene.areas)
@@ -220,8 +226,16 @@ def stage(data,hold,stops,preferred=None):
         # Constraints from this snapshot end at the barrier, never on its tail.
         access=_approaches(scene,n,stops[n],blocked)
         candidates=(access & dist.keys())-reserved-future[n]
-        options[n]=sorted((v for v in candidates if scene.valid_step(n,(v,v,1.))),
-                          key=lambda v:(dist[v]+(5. if v in traffic else 0.),dist[v],v))
+        candidates.difference_update(item.get('excludedBays',()))
+        group=scene.ag[n]['groupName']
+        def rank(v):
+            # A short detour to a quiet spur is preferable to parking at a junction.
+            degree=len(neighbours[group,v])
+            penalty=5. if v in traffic else 0.
+            if item.get('routeWait') or item.get('resourceWait') or item.get('passage'):
+                penalty+=(7. if v in traffic else 0.)+8.*max(0,degree-2)
+            return dist[v]+penalty,dist[v],v
+        options[n]=sorted((v for v in candidates if scene.valid_step(n,(v,v,1.))),key=rank)
         if not options[n]:
             if blocked and not (access & (dist.keys()-reserved)):
                 raise ValueError(n+' 当前固定占用条件下无可达候补点，保留原任务')
@@ -284,3 +298,91 @@ def stage_resources(data,existing,fixed):
         stops={n:list(s.targets[n][:-1]) for n in s.ids}
         stage(d,hold,stops)
     return hold
+
+
+def stage_passages(data, existing, fixed, departures):
+    """Protect a compulsory intermediate stop until its current customer leaves."""
+    if not departures:
+        return {}
+    from .model import Scene
+    d=private_view(data,existing)
+    s=Scene(d,True)
+    parked={}
+    for owner,next_stop in sorted(departures.items()):
+        if owner not in s.ag or owner in existing or owner in s.lifts:continue
+        gate=s.ag[owner]['endPoint']
+        if not next_stop or gate==next_stop or not (s.front[owner] or s.old[owner]):continue
+        if not s.valid(owner,s.old[owner]):continue
+        for key,start,end,_ in s.windows(owner,s.old[owner]):
+            if key==('station',gate) and end==float('inf'):
+                parked[gate]=(owner,start)
+    hold={}
+    for n in sorted(s.eligible-set(fixed)-set(existing)):
+        goal=s.ag[n]['endPoint']
+        if s.front[n] or s.old[n] or s.start[n]==goal or s.targets[n]!=(goal,) or s.locks.get(s.start[n]) not in (None,n):continue
+        path=s.route(n)
+        if not path:continue
+        for key,_,end,_ in s.windows(n,path):
+            if key[0]!='station' or key[1] not in parked:continue
+            gate=key[1]
+            owner,arrival=parked[gate]
+            if gate in (s.start[n],goal) or end<=arrival or s.route(n,key):continue
+            hold[n]=dict(goal=goal,node=s.start[n],owner=owner,
+                         passage=gate,blockedPoints=[gate])
+            break
+    if hold:
+        stage(d,hold,{n:list(s.targets[n][:-1]) for n in s.ids},departures)
+    return hold
+
+def stage_blocked(data,existing,fixed,departures=None,*,retry=(),exclude=(),avoid=()):
+    """Plan only an executable approach. Keep a closed barrier before the real tail."""
+    from .model import Scene
+    starts=stage_starts(data,existing,fixed)
+    existing={**existing,**starts}
+    d=private_view(data,existing)
+    s=Scene(d,True)
+    fresh={n for n in s.eligible-set(fixed)-set(existing)
+           if not s.old[n] and not s.front[n] and s.start[n]!=s.ag[n]['endPoint']}
+    if not fresh:return starts
+    obstacles=fixed_approach_owners(s)
+    hold={}
+    for n in sorted(fresh):
+        a=s.start[n];g=s.ag[n]['endPoint']
+        if s.locks.get(a) not in (None,n) or not s.route(n):continue
+        blocked={pt for pt,owners in obstacles.items() if owners-{n}}|set(avoid)
+        if a in blocked:continue
+        # If the complete business route remains open, give the ordinary solver
+        # the first chance. Retry a staged prefix only on a verified failure.
+        if n not in retry and (not blocked or reachable(s,n,s.targets[n],blocked)):continue
+        if retry and n not in retry:continue
+        gates=[b for _,b,_ in s.route(n) if b in blocked]
+        owner=min(obstacles[gates[0]]-{n},default=None) if gates else None
+        hold[n]=dict(goal=g,node=a,owner=owner,routeWait=True,
+                     blockedPoints=sorted(blocked),excludedBays=sorted(exclude))
+    if hold:
+        stage(d,hold,{n:list(s.targets[n][:-1]) for n in s.ids},departures)
+    return {**starts,**hold}
+
+def stage_starts(data, existing, fixed=()):
+    """Build an inactive task prefix, never grant a claim to somebody else's station."""
+    from .model import Scene
+    fixed=set(fixed)
+    names=[r['robotName'] for r in data['agents']
+           if r['robotName'] not in fixed and r['robotName'] not in existing
+           and data['lockedStations'].get(r['startPoint']) not in (None,r['robotName'])
+           and not data['navTaskQueueMap'].get(r['robotName'])
+           and not data['runningTaskMap'].get(r['robotName'])]
+    if not names:return {}
+    scene=Scene(data,True)
+    holds={}
+    for n in names:
+        a=scene.start[n]
+        g=scene.ag[n]['endPoint']
+        if n not in scene.eligible or n in scene.lifts or a==g:continue
+        if n in scene.locks.values():raise ValueError(n+' 当前持锁位置与待启动起点不一致')
+        route=scene.route(n)
+        if not route or not scene.valid(n,route):
+            raise ValueError(n+' 无合法启动后路径，请复核拓扑和禁行')
+        holds[n]=dict(startWait=True,owner=scene.locks[a],goal=g,node=a,
+                      tail=[list(t) for t in route],via=list(scene.targets[n][:-1]))
+    return holds

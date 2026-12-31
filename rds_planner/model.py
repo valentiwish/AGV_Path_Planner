@@ -8,6 +8,8 @@ FIELDS=set('pathList agents controlAreas navTaskQueueMap runningTaskMap taskStat
 from .settings import DEFAULT
 from .lift import seconds,transfer,shafts
 
+SAME_POINT_LENGTH=0.001
+
 def unpack(t):
     d=t['totalCurveLength']
     if type(d) not in (float,int) or not isfinite(d) or d<0 or (not d and not transfer(t['startPoint'],t['endPoint'],d)):
@@ -47,6 +49,7 @@ class Scene:
         self.raw=data
         self.deferred_resources=frozenset()
         self.isolated=frozenset();self.isolation={};self.avoid_goals={}
+        self.approach_gates={}
         self.ag={x['robotName']:x for x in data['agents']}
         if len(self.ag)!=len(data['agents']) or not all(self.ag):raise ValueError('车辆标识异常')
         self.ids=tuple(sorted(self.ag))
@@ -146,6 +149,12 @@ class Scene:
                     and tuple(goals)==(goal,) and n not in self.lifts):
                 goals=()
             if (not goals or goals[-1]!=goal) and (a!=goal or q or active or goals):goals+=(goal,)
+            # A new stationary acknowledgement has no motion to schedule.
+            # Keep its full parking window and never erase a visit via another stop.
+            if active and a==goal and not q and n not in self.lifts and goals==(a,):
+                self.park_only.add(n)
+                self.targets[n]=()
+                continue
             self.targets[n]=goals
             if not self.valid(n,q):self.invalid.add(n)
             if (q or a!=goal or active) and data['robotForElevatorFSMMap'].get(n,0)==0:
@@ -181,7 +190,7 @@ class Scene:
     def valid_step(self,n,t):
         a,b,d=t
         if a in self.banned or b in self.banned or (a,b) in self.closed or d<0 or not isfinite(d):return False
-        if a==b:return 0<d<=1 and (self.allow_wait_steps or (self.ag[n]['groupName'],a,d) in self.wait_edges)
+        if a==b:return 0<d<=1 and (self.allow_wait_steps or abs(d-SAME_POINT_LENGTH)<1e-9 or (self.ag[n]['groupName'],a,d) in self.wait_edges)
         if n in self.lifts and (a,b,d) in self.lift_edges:return True
         length=self.graph[self.ag[n]['groupName'],a].get(b)
         return length is not None and bool(length)==bool(d) and abs(length-d)<=max(1e-4,length*2e-7)
@@ -191,7 +200,7 @@ class Scene:
         goal=self.ag[n]['endPoint']
         for t in p:
             if not self.cfg['allow_return'] and a==goal and t[1]!=goal:return False
-            if t[1]==self.avoid_goals.get(n) or t[0]!=a or not self.valid_step(n,t):return False
+            if t[1] in (self.avoid_goals.get(n),self.approach_gates.get(n)) or t[0]!=a or not self.valid_step(n,t):return False
             a=t[1]
         return a==self.ag[n]['endPoint'] and matches(p,self.targets[n])
 
@@ -201,6 +210,9 @@ class Scene:
         a=self.start[n]; out=[]
         banned=self.banned.copy();closed=self.closed.copy()
         if n in self.avoid_goals:banned.add(self.avoid_goals[n])
+        if n in self.approach_gates:banned.add(self.approach_gates[n])
+        guard=getattr(self,'guards',{}).get(n)
+        if guard and guard.get('routeWait'):banned.update(guard['blockedPoints'])
         if avoid:
             if avoid[0]=='station':banned.add(avoid[1])
             if avoid[0]=='lane':closed.update([avoid[1:],avoid[:0:-1]])
@@ -234,6 +246,9 @@ class Scene:
         # Isolation installs exactly one projected calendar in static.
         # Check before consulting cache, including for an unchanged old suffix.
         if n in self.lifts or n in self.isolated:return ()
+        if (getattr(self,'guards',{}).get(n,{}).get('startWait')
+                and self.locks.get(self.start[n]) not in (None,n)):
+            return ()  # the foreign lock and its actual route stay in the calendar
         key=n,suffix
         if key in self.cache:return self.cache[key]
         path=self.front[n]+suffix
@@ -279,6 +294,9 @@ class Scene:
                 if p!=self.old[n]:return False
                 continue
             if n in ids and not p:return False
+            if p!=self.old[n] and getattr(self,'external_tail',None):
+                if any(('station',b) in self.external_tail or self.external_tail.intersection(
+                        self.areas.get(b,())) for a,b,d in p):return False
             # Transit is allowed. A newly introduced permanent parking point
             # must not strand a suspended mission when its restriction clears.
             if self.deferred_resources and p and p!=self.old[n] and (

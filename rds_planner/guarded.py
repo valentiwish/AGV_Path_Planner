@@ -1,9 +1,13 @@
 """A hold is a barrier in a real route, never an alternative mission endpoint."""
-from .model import unpack, wire, same_steps
+from .model import unpack, wire, same_steps, SAME_POINT_LENGTH
 from copy import deepcopy
 from heapq import heappush,heappop
 
 PERIOD=20
+START_PERIOD=10
+
+def period(item):
+    return START_PERIOD if item.get('startWait') else PERIOD
 
 def onward(s,n,bay,goal,avoid=()):
     group=s.ag[n]['groupName']
@@ -23,7 +27,7 @@ def tail(item):
 
 def barrier(item):
     v=item['node']
-    return ((v,v,1.),)*PERIOD+tail(item)
+    return ((v,v,1.),)*period(item)+tail(item)
 
 def check_leg(s,n,item):
     v=item['node'];g=item['goal']
@@ -57,8 +61,34 @@ def project(s,waiting):
         v=item['node'];g=item['goal']
         if s.ag[n]['endPoint']!=g:
             raise ValueError(n+' 候补原终点不匹配')
+        if item.get('startWait'):
+            if (s.start[n]!=v or n in s.lifts or
+                any(a!=v or b!=v for a,b,d in s.front[n])):
+                raise ValueError(n+' 启动等待已不在原边界')
+            check_leg(s,n,item)
+            pending=s.old[n]
+            rest=tail(item)
+            if pending:
+                head=pending[:-len(rest)]
+                if (len(head)>START_PERIOD or not same_steps(pending[-len(rest):],rest)
+                    or any(a!=v or b!=v or d!=1. for a,b,d in head)):
+                    raise ValueError(n+' 启动等待队列或尾段已改变')
+            # A declared start is not a second occupant of the live owner's lock.
+            # This task has no executable navigation segment before re-admission.
+            s.guards[n]=item
+            # An expired hold that is repeated in another active batch must
+            # never turn into a naked movement tail while it is still blocked.
+            expired=pending and same_steps(pending,rest) and not s.front[n]
+            s.parked_guards[n]=barrier(item) if not pending or (s.active and expired) else pending
+            s.eligible.discard(n)
+            s.targets[n]=()
+            s.ag[n]=dict(s.ag[n],endPoint=v)
+            s.old[n]=()
+            s.invalid.discard(n)
+            continue
         if not s.cfg['allow_return'] and any(b==g for a,b,d in s.front[n]):raise ValueError(n+' 已下发进站动作不可改为候补')
         s.guards[n]=item
+        if item.get("passage"):s.approach_gates[n]=item["passage"]
         s.ag[n]=dict(s.ag[n],endPoint=v)
         if not s.cfg['allow_return']:s.avoid_goals[n]=g
         targets=s.targets[n]
@@ -84,8 +114,9 @@ def outbound(s,plan,ids):
     for n in ids:
         if n in s.park_only:
             a=s.start[n]
-            if not s.valid_step(n,(a,a,1.)):raise ValueError(n+' 缺少合法同站等待步')
-            actual[n]=((a,a,1.),)
+            step=(a,a,SAME_POINT_LENGTH)
+            if not s.valid_step(n,step):raise ValueError(n+' 同站回执违反禁行约束')
+            actual[n]=(step,)
             continue
         item=getattr(s,'guards',{}).get(n)
         if not item:continue
@@ -107,7 +138,7 @@ def decoded(s,n,steps):
     q=tuple(map(unpack,steps))
     if n in s.park_only:
         a=s.start[n]
-        if q!=((a,a,1.),) or not s.valid_step(n,q[0]):raise ValueError(n+' 只读停车回执被改写')
+        if not same_steps(q,((a,a,SAME_POINT_LENGTH),)) or not s.valid_step(n,q[0]):raise ValueError(n+' 只读停车回执被改写')
         return ()
     item=getattr(s,'guards',{}).get(n)
     if not item:return q
@@ -134,14 +165,14 @@ def private_view(data,known):
     return d
 
 def renewal_steps(data,robot,item):
-    """Create only the exact 20 s hold + original tail, after admission and ACK.
+    """Create only the configured hold + original tail, after admission and ACK.
     The caller must keep the barrier closed and check release on each expiry.
     """
     from .model import Scene
     scene=Scene(data)
     check_leg(scene,robot,item)
     if (scene.ag[robot]['endPoint']!=item['goal'] or scene.start[robot]!=item['node']
-            or scene.locks.get(item['node'])!=robot or scene.front[robot]
+            or (not item.get('startWait') and scene.locks.get(item['node'])!=robot) or scene.front[robot]
             or not same_steps(scene.old[robot],tail(item))
             or robot not in scene.eligible):
         raise ValueError(robot+' 续等仅适用于候补站已锁定、倒计时结束且尚未下发进站段的车辆')
@@ -151,7 +182,7 @@ def relocate(s, fixed=(), departures=None):
     """Suggest new parking only for a stationary guard blocking real work.
     No changes to the live guard book until the host accepts the callback.
     """
-    parked=getattr(s,'parked_guards',{})
+    parked={n:q for n,q in getattr(s,'parked_guards',{}).items() if not s.guards[n].get('startWait')}
     if not parked:return {}
     fixed=set(fixed)
     # Compare the current executable route, not another guard's barred suffix.

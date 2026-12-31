@@ -152,13 +152,18 @@ class Planner:
         self._prepared=(deepcopy(data),s.old,plan,deepcopy(info))
         return {k:info[k] for k in ('newIds','mandatory','predicted','solveIds','fixedIds','scopeMs','score')}
 
-    def accept_active(self, body):
+    def accept_active(self, body, *, _staged=None):
         """2.3.2. Return this receipt immediately; do not send a passive start."""
         start = monotonic()
         try:
             self._idle()
             data, ids = _active(body)
             moved=propose_active(data,self._holds,self._fixed,self._departures)
+            if _staged is not None:
+                moved.update(_staged)
+            elif self._staging:
+                from .shared_goal import stage_blocked
+                moved.update(stage_blocked(data,{**self._holds,**moved},self._fixed,self._departures))
             holds={**self._holds,**moved}
             require(len({holds.get(a["robotName"],{}).get("node",a["endPoint"]) for a in data["agents"]}) == len(ids),
                     "共用终点需要先 prepare_dispatch 并同步候补记录，冻结原业务终点")

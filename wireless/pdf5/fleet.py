@@ -1,9 +1,9 @@
 """PDF5 wire membership and immutable running queues. Use the installed SDK for verification."""
 from copy import deepcopy
-from time import monotonic
-from rds_planner.guarded import remembered
+from rds_planner.guarded import remembered, tail
+from rds_planner.shared_goal import stage_blocked
 from rds_planner.insertion import underway
-from rds_planner.model import Scene
+from rds_planner.model import Scene, same_steps, unpack
 from rds_planner import Planner, check_data
 from .admission import check_frozen_map, forbidden_key, frozen_stops
 
@@ -24,18 +24,29 @@ class FleetPlanner(Planner):
                 readonly.add(n)
         return readonly
 
-    def scope(self, data, ids, fixed, holds, deadline, handoff=None):
+    def scope(self, data, ids, fixed, holds, handoff=None, *, retry=None,
+              departures=None):
         """Preview a private full scene, without touching an unconfirmed earlier job."""
         readonly = self.readonly(data, ids, fixed)
         editable = [n for n in ids if n not in readonly]
-        if not editable:
+        # Stationary acknowledgements and held starts have no editable move.
+        # They still need a receipt even when the SDK selects no new route.
+        receipts = set()
+        for n in ids:
+            if (n in fixed or data["robotForElevatorFSMMap"].get(n)
+                    or data["runningTaskMap"].get(n)):
+                continue
+            q = data["navTaskQueueMap"].get(n, [])
+            if not q and (n in readonly or n in holds):
+                receipts.add(n)
+            elif n in holds and q and same_steps(tuple(map(unpack, q)), tail(holds[n])):
+                receipts.add(n)
+        if not editable and not receipts:
             raise ValueError("没有需要规划的可调整车辆")
         if not readonly and not any(data["runningTaskMap"].values()) and not any(data["navTaskQueueMap"].values()):
             return editable, None
-        budget = min(self.config["budget"], int((deadline - monotonic()) * 1000))
-        if budget < 300:
-            raise ValueError("主动受理剩余时间不足以完成选车")
-        probe = FleetPlanner(dict(self.config, budget=budget), allow_wait_steps=True)
+        # Let the SDK own the selection and search budgets.
+        probe = FleetPlanner(dict(self.config), allow_wait_steps=True)
         probe.enable_staging({}, fixed)
         probe.sync_waiting(holds)
         probe._full_active = data
@@ -43,10 +54,33 @@ class FleetPlanner(Planner):
         probe._external = set(fixed)
         # A scene with only new assignments (possibly with static guards)
         # does not always meet the SDK's incremental precondition.
-        if not underway(probe._scene(data, True)):
-            return editable, None
-        result = probe.precheck_active({"data": data})
+        scene = probe._scene(data, True)
+        if not underway(scene):
+            return [n for n in ids if n in editable or n in receipts], None
+        try:
+            result = probe.precheck_active({"data": data})
+        except ValueError:
+            if retry is None or probe.diagnostics.get("failureCode") not in ("SEARCH_UNVERIFIED", "TIME_LIMIT"):
+                raise
+            fresh = [n for n in editable if not scene.front[n] and not scene.old[n] and n not in holds]
+            if not fresh:
+                raise
+            avoid = {key[1] for key in scene.deferred_resources if key[0] == "station"}
+            avoid.update(key[1] for key, _, end, owner in scene.static
+                         if key[0] == "station" and end == float("inf") and owner not in fresh)
+            extra = stage_blocked(data, holds, fixed, departures, retry=fresh, avoid=avoid)
+            if not extra:
+                raise
+            selected = self.scope(data, ids, fixed, {**holds, **extra}, handoff)
+            retry.update(extra)
+            return selected
         chosen = set(result["solveIds"])
+        if receipts - chosen:
+            if not chosen <= set(editable) or not set(result["mandatory"]) <= chosen | receipts:
+                raise ValueError("未确认可提交的主动调整范围")
+            if handoff in editable:
+                chosen.add(handoff)
+            return [n for n in ids if n in chosen or n in receipts], None
         if handoff and handoff not in holds and handoff in editable and handoff not in chosen:
             # Releasing a latched tail needs a receipt even if its geometry
             # is unchanged. Revalidate the actual route with the SDK after ACK.
@@ -55,8 +89,6 @@ class FleetPlanner(Planner):
                 return [n for n in ids if n in chosen], None
         if not chosen or not chosen <= set(editable) or not set(result["mandatory"]) <= chosen:
             raise ValueError("未确认可提交的主动调整范围")
-        if monotonic() >= deadline:
-            raise ValueError("主动选车超过受理时限")
         # The SDK normally drops its witness if the wire membership shrinks.
         # Bind only this request's local witness to its selected job.
         _, old, plan, info = probe._prepared
@@ -78,7 +110,8 @@ class FleetPlanner(Planner):
         for key in ('robotRunDTOListMap','taskStatusMap','navTaskQueueMap',
                     'runningTaskMap','robotForElevatorFSMMap'):
             request[key]={n:x for n,x in data[key].items() if n in requested}
-        receipt = super().accept_active({"data":request})
+        # Staging is computed against the full fleet before narrowing the wire set.
+        receipt = super().accept_active({"data":request}, _staged={})
         if receipt["status"] == "success":
             if witness:
                 self._job["preview"] = witness
@@ -88,16 +121,6 @@ class FleetPlanner(Planner):
             self.diagnostics.update(visible=len(names), editable=len(editable),
                                     fixed=sorted(readonly.intersection(names)))
         return receipt
-
-    # Optional transport hook for a post-ACK frame that straddles dispatch.
-    progress_frame = None
-
-    def plan(self, ack, frozen=None, *, latest=None):
-        job = self._job
-        if (self.progress_frame and frozen and job and job["mode"] == "passive"
-                and job.get("accepted") and "payload" not in job):
-            frozen = self.progress_frame(job, frozen)
-        return super().plan(ack, frozen, latest=latest)
 
     def finish(self, task_id, *, applied):
         job = self._job or {}
@@ -126,6 +149,13 @@ class FleetPlanner(Planner):
             remaining[n] = dict(stationList=list(scene.targets[n]), priority=scene.priority[n])
         self.bind_remaining(frame, remaining)
         self.sync_waiting({n: item for n, item in holds.items() if n in remaining})
+
+    def needs_background_refresh(self):
+        """Ask for a fresher sample if two read-only trajectories overlap."""
+        selected = set(self._job["ids"])
+        scene = self._scene(self._job["data"], True)
+        return any(a not in selected and b not in selected
+                   for _, _, a, b, *_ in scene.conflicts(scene.old))
 
     def align_frozen(self, data, session):
         """Protect the receipt while accounting for live read-only trajectories."""
@@ -217,7 +247,7 @@ class FleetPlanner(Planner):
             memory = {n: route for n, route in memory.items() if n not in self._fixed}
         scene = super()._scene(data, active, memory)
         if active:
-            from rds_planner.phases import isolate_active
+            from rds_planner.phases import isolate_active, isolate_external_queue
             isolate_active(scene)
             if scene.isolated-set(getattr(self, '_readonly', set())):
                 raise ValueError('受阻旧队列必须在发出主动请求前分离，不能下发失效路径')
@@ -240,6 +270,7 @@ class FleetPlanner(Planner):
                 if not scene.valid(n, scene.old[n]):
                     raise ValueError(n + " 固定路线与终点或拓扑不一致")
                 scene.invalid.discard(n)
+            isolate_external_queue(scene, self._external)
             self.diagnostics.update(issuedCars=sum(bool(p) for p in scene.front.values()),
                                     areaPoints=len(scene.areas))
         return scene

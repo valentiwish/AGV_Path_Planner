@@ -1,4 +1,5 @@
 """Select a complete planner branch only when active planning is requested."""
+from functools import partial
 from typing import Any, Dict
 
 from fastapi import FastAPI, Request, Response
@@ -24,15 +25,18 @@ def shutdown():
             branch.socket.SNAPSHOT_GATE.close()
 
 
-def resolve_active_request(data):
+def resolve_active_request(data, request=None):
     branch = mode_selection.select(data, wireless, optical)
     receiver.snapshot_gate = branch.socket.SNAPSHOT_GATE
-    return branch.active.validate_active_data, branch.active.accept_active_request
+    accept = branch.active.accept_active_request
+    if branch is wireless and request is not None:
+        accept = partial(accept, request=request)
+    return branch.active.validate_active_data, accept
 
 
 @app.post("/pathPlanningTask")
 async def path_planning_task(request: Request) -> Dict[str, Any]:
-    return await handle_active_request(request, resolve_active_request)
+    return await handle_active_request(request, partial(resolve_active_request, request=request))
 
 
 @app.post("/pathPlanning/ack", status_code=200)
